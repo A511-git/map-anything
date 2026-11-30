@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
 """
-N-view MapAnything reconstruction with an auto mode and a condition mode.
+N-view MapAnything reconstruction.
 
-Neither mode passes depth.
+The input folder looks like this:
 
-  auto       No pose prior. The cloud and cameras are the model's view-0 outputs.
-             With a scene JSON, each photo and its K are passed.
-             With no scene JSON, only the photos are passed and the model predicts K.
-  condition  JSON cam-to-world poses are injected, like v3 depth_mode=condition
-             injects depth. Exported cameras are
-             T_world_i = T_gt_anchor @ inv(T_pred_0) @ T_pred_i.
-             A scene JSON is required.
+    9oPhlqgwrM_11.jpg
+    9oPhlqgwrM_11.npy          camera-frame points, Z is depth
+    9oPhlqgwrM_poses_world_opencv_rdf.json
+                              intrinsicsImage and cameraToWorld per frame
 
-Images are named {scene_id}_{img_id}.jpg when a scene JSON is present. Each scene
-has {scene_id}_poses_world_opencv_rdf.json, and each photo is paired with that
-img_id. Images from every scene in the folder are passed together. Without a
-scene JSON, auto uses every image file in the folder.
+By default every available signal is passed: the photo, K, the depth, and the
+pose, all in metric scale. The same ignore flags as model.infer turn each one
+off. Exported cameras stay in the model's view-0 frame.
+
+Images are named {scene_id}_{img_id}.jpg. Images from every scene in the folder
+are passed together. At least two images.
 
 Writes pointcloud.ply, cameras.json, and depths/<stem>_depth.npy (s = Z).
 
 Usage:
-    python scripts/calibrate_n_perspective_images.py --mode auto ^
+    python scripts/calibrate_n_perspective_images.py ^
         --input C:\\Users\\A-511\\Downloads\\single_face ^
-        --output output/single_face_auto
-    python scripts/calibrate_n_perspective_images.py --mode condition ^
+        --output output/single_face
+    python scripts/calibrate_n_perspective_images.py ^
         --input C:\\Users\\A-511\\Downloads\\single_face ^
-        --output output/single_face_condition
+        --output output/single_face_images ^
+        --ignore_calibration_inputs --ignore_depth_inputs --ignore_pose_inputs
 """
 
 from __future__ import annotations
@@ -114,20 +114,36 @@ def _views_from_images(images: List[Path], input_dir: Path) -> List[Dict[str, An
             f"Expected at least 2 images in {input_dir}, found {len(images)}."
         )
     return [
-        {
-            "image_path": image_path,
-            "scene_id": None,
-            "frame_index": None,
-            "pose_json": None,
-            "c2w": None,
-            "intrinsics": None,
-        }
+        _make_view(image_path, scene_id=None, frame_index=None, intrinsics=None, c2w=None)
         for image_path in images
     ]
 
 
-def discover_views(input_dir: Path, *, require_json: bool) -> List[Dict[str, Any]]:
-    """Pair images with scene JSON frames, or use the images alone when auto has no JSON."""
+def _depth_file(image_path: Path) -> Optional[Path]:
+    path = image_path.with_suffix(".npy")
+    return path if path.is_file() else None
+
+
+def _make_view(
+    image_path: Path,
+    *,
+    scene_id: Optional[str],
+    frame_index: Optional[int],
+    intrinsics: Optional[np.ndarray],
+    c2w: Optional[np.ndarray],
+) -> Dict[str, Any]:
+    return {
+        "image_path": image_path,
+        "scene_id": scene_id,
+        "frame_index": frame_index,
+        "intrinsics": intrinsics,
+        "c2w": c2w,
+        "depth_path": _depth_file(image_path),
+    }
+
+
+def discover_views(input_dir: Path) -> List[Dict[str, Any]]:
+    """Pair images with scene JSON intrinsics, or use the images alone when no JSON exists."""
     if not input_dir.is_dir():
         raise FileNotFoundError(f"Input folder not found: {input_dir}")
 
@@ -137,14 +153,7 @@ def discover_views(input_dir: Path, *, require_json: bool) -> List[Dict[str, Any
         if scene_id:
             pose_jsons[scene_id] = path
     if not pose_jsons:
-        if require_json:
-            raise FileNotFoundError(
-                f"No *{POSE_JSON_SUFFIX} files in {input_dir}"
-            )
-        print(
-            f"No *{POSE_JSON_SUFFIX} files in {input_dir}. "
-            "Auto will pass images only."
-        )
+        print(f"No *{POSE_JSON_SUFFIX} files in {input_dir}.")
         return _views_from_images(_list_images(input_dir), input_dir)
 
     images = _list_images(input_dir)
@@ -172,29 +181,23 @@ def discover_views(input_dir: Path, *, require_json: bool) -> List[Dict[str, Any
 
         frame = _load_frame(pose_jsons[scene_id], frame_index)
         intrinsics = frame.get("intrinsicsImage")
-        if not isinstance(intrinsics, dict) or not all(
+        intrinsics_matrix = None
+        if isinstance(intrinsics, dict) and all(
             key in intrinsics for key in ("fx", "fy", "cx", "cy")
         ):
-            raise ValueError(
-                f"Frame {frame_index} in {pose_jsons[scene_id].name} "
-                "is missing intrinsicsImage fx, fy, cx, cy."
-            )
+            intrinsics_matrix = _intrinsics_dict_to_matrix(intrinsics)
+        c2w = None
         c2w_values = frame.get("cameraToWorld") or frame.get("worldFromCamera")
-        if not isinstance(c2w_values, list):
-            raise ValueError(
-                f"Frame {frame_index} in {pose_jsons[scene_id].name} "
-                "is missing cameraToWorld."
-            )
-
+        if isinstance(c2w_values, list):
+            c2w = _column_major_list_to_mat4(c2w_values)
         views.append(
-            {
-                "image_path": image_path,
-                "scene_id": scene_id,
-                "frame_index": frame_index,
-                "pose_json": pose_jsons[scene_id],
-                "c2w": _column_major_list_to_mat4(c2w_values),
-                "intrinsics": _intrinsics_dict_to_matrix(intrinsics),
-            }
+            _make_view(
+                image_path,
+                scene_id=scene_id,
+                frame_index=frame_index,
+                intrinsics=intrinsics_matrix,
+                c2w=c2w,
+            )
         )
 
     if len(views) < 2:
@@ -341,38 +344,59 @@ def _input_k_at_network_resolution(
     return k
 
 
-def _amp_settings(device: str) -> Tuple[bool, str]:
-    import torch
+def load_depth_z(path: Path, image_hw: Tuple[int, int]) -> np.ndarray:
+    """Camera Z for one photo, shaped (H, W) to match that photo.
 
-    if str(device).startswith("cuda") and torch.cuda.is_available():
-        try:
-            major, _ = torch.cuda.get_device_capability(device)
-            amp_dtype = "bf16" if major >= 8 and torch.cuda.is_bf16_supported() else "fp16"
-        except Exception:
-            amp_dtype = "fp16"
-        return True, amp_dtype
-    return False, "fp32"
-
-
-def map_predicted_poses_to_world(
-    pred_poses: np.ndarray,
-    anchor_c2w: np.ndarray,
-) -> np.ndarray:
-    """Lift latent cam-to-world poses into the anchor camera's world.
-
-    MapAnything returns poses in its own frame, with view 0 near the origin.
-    Removing that view-0 pose and applying the anchor keeps the first camera
-    on its known world pose and carries the solved relative pose:
-
-        T_world_i = T_gt_anchor @ inv(T_pred_0) @ T_pred_i
+    The sibling .npy is either an (H, W) depth map, an (H, W, 3) camera-frame
+    point map, or the same point map flattened to (H*W, 3). A coarser grid with
+    the photo's aspect is bilinearly resized up to the photo.
     """
-    anchor = np.asarray(anchor_c2w, dtype=np.float64)
-    pred0 = np.asarray(pred_poses[0], dtype=np.float64)
-    world_from_latent = anchor @ np.linalg.inv(pred0)
-    mapped = np.empty((len(pred_poses), 4, 4), dtype=np.float64)
-    for index, pred in enumerate(pred_poses):
-        mapped[index] = world_from_latent @ np.asarray(pred, dtype=np.float64)
-    return mapped
+    import torch
+    import torch.nn.functional as F
+
+    arr = np.asarray(np.load(path))
+    image_h, image_w = image_hw
+    if arr.ndim == 3 and arr.shape[-1] == 1:
+        arr = arr[..., 0]
+    if arr.ndim == 3 and arr.shape[-1] == 3:
+        z = arr[..., 2]
+    elif arr.ndim == 2 and arr.shape[1] == 3 and arr.shape[0] != image_h:
+        count = arr.shape[0]
+        aspect = image_w / image_h
+        grid_h = int(round(np.sqrt(count / aspect)))
+        if grid_h <= 0 or count % grid_h != 0:
+            raise ValueError(
+                f"Depth file {path.name} has {count} points, which do not form a "
+                f"grid matching the {image_w}x{image_h} photo."
+            )
+        grid_w = count // grid_h
+        if abs((grid_w / grid_h) - aspect) > 0.02:
+            raise ValueError(
+                f"Depth file {path.name} grid {grid_w}x{grid_h} does not match "
+                f"the {image_w}x{image_h} photo."
+            )
+        z = arr.reshape(grid_h, grid_w, 3)[..., 2]
+    elif arr.ndim == 2:
+        z = arr
+    else:
+        raise ValueError(
+            f"Depth file {path.name} has shape {arr.shape}. "
+            "Expected (H, W) depth or (H, W, 3) / (H*W, 3) camera points."
+        )
+    z = z.astype(np.float32)
+    if z.shape == (image_h, image_w):
+        return np.ascontiguousarray(z)
+    resized = F.interpolate(
+        torch.from_numpy(z)[None, None],
+        size=(image_h, image_w),
+        mode="bilinear",
+        align_corners=False,
+    )
+    return np.ascontiguousarray(resized[0, 0].numpy(), dtype=np.float32)
+
+
+def _missing_names(views: List[Dict[str, Any]], key: str) -> List[str]:
+    return [view["image_path"].name for view in views if view[key] is None]
 
 
 def _metric_scale(pred: dict) -> float:
@@ -396,13 +420,17 @@ def run_calibration(
     input_dir: Path,
     output_dir: Path,
     *,
-    mode: str,
     voxel_size: Optional[float] = 0.01,
     dense: bool = False,
-    max_depth: Optional[float] = 25.0,
+    max_depth: Optional[float] = 50.0,
     minibatch_size: int = 1,
     model_name: str = "facebook/map-anything",
     device: Optional[str] = None,
+    ignore_calibration_inputs: bool = False,
+    ignore_depth_inputs: bool = False,
+    ignore_pose_inputs: bool = False,
+    ignore_depth_scale_inputs: bool = False,
+    ignore_pose_scale_inputs: bool = False,
 ) -> None:
     import torch
     from mapanything.models import MapAnything
@@ -415,49 +443,68 @@ def run_calibration(
     except ModuleNotFoundError:
         from reconstruct_from_posed_images_v3 import export_point_cloud
 
-    if mode not in ("auto", "condition"):
-        raise ValueError(f"mode must be 'auto' or 'condition', got {mode!r}")
-    use_pose_prior = mode == "condition"
+    views = discover_views(input_dir)
+    if not ignore_depth_inputs and ignore_calibration_inputs:
+        raise ValueError(
+            "Depth input requires intrinsics. "
+            "Leave calibration on, or pass --ignore_depth_inputs."
+        )
+    if not ignore_calibration_inputs:
+        missing = _missing_names(views, "intrinsics")
+        if missing:
+            raise FileNotFoundError(
+                "Intrinsics missing for "
+                + ", ".join(missing)
+                + ". Pass --ignore_calibration_inputs to run without K."
+            )
+    if not ignore_pose_inputs:
+        missing = _missing_names(views, "c2w")
+        if missing:
+            raise FileNotFoundError(
+                "Poses missing for "
+                + ", ".join(missing)
+                + ". Pass --ignore_pose_inputs to run without poses."
+            )
+    if not ignore_depth_inputs:
+        missing = _missing_names(views, "depth_path")
+        if missing:
+            raise FileNotFoundError(
+                "Depth .npy missing for "
+                + ", ".join(missing)
+                + ". Pass --ignore_depth_inputs to run without depth."
+            )
 
-    views = discover_views(input_dir, require_json=use_pose_prior)
-    passed_intrinsics = all(view["intrinsics"] is not None for view in views)
     print(f"Input: {input_dir}")
-    print(f"Mode: {mode}")
+    print(
+        "Model inputs: "
+        f"K={'off' if ignore_calibration_inputs else 'on'}, "
+        f"depth={'off' if ignore_depth_inputs else 'on'}, "
+        f"poses={'off' if ignore_pose_inputs else 'on'}, "
+        f"depth scale={'off' if ignore_depth_scale_inputs else 'on'}, "
+        f"pose scale={'off' if ignore_pose_scale_inputs else 'on'}"
+    )
     print(f"Paired {len(views)} perspective images:")
     for view in views:
-        if use_pose_prior:
-            center = view["c2w"][:3, 3]
-            pose_note = f"xyz=({center[0]:.3f}, {center[1]:.3f}, {center[2]:.3f})"
-        else:
-            pose_note = "pose prior off"
         if view["intrinsics"] is None:
-            k_note = "K predicted"
+            k_note = "K=missing"
         else:
             k = view["intrinsics"]
             k_note = f"K=({k[0, 0]:.1f}, {k[1, 1]:.1f}, {k[0, 2]:.1f}, {k[1, 2]:.1f})"
         scene = view["scene_id"] if view["scene_id"] is not None else "-"
         frame = view["frame_index"] if view["frame_index"] is not None else "-"
+        pose_note = "pose=yes" if view["c2w"] is not None else "pose=missing"
+        depth_note = "depth=yes" if view["depth_path"] is not None else "depth=missing"
         print(
             f"  {view['image_path'].name}  scene={scene}  "
-            f"frame={frame}  {pose_note}  {k_note}"
+            f"frame={frame}  {k_note}  {pose_note}  {depth_note}"
         )
 
     if device is None:
         device = get_device()
-    print(f"\n[Model] Loading MapAnything ({model_name}) on {device}...")
+    print(f"Using device: {device}")
+    print(f"Loading MapAnything ({model_name})")
     model = MapAnything.from_pretrained(model_name).to(device)
     model.eval()
-    use_amp, amp_dtype = _amp_settings(str(device))
-    print(f"[Model] Device: {device}, Mixed Precision AMP: {amp_dtype.upper()}")
-    if use_pose_prior:
-        print("[Mode] condition: inject JSON poses, no depth")
-        print("[Mode] Export T_gt_anchor @ inv(T_pred_0) @ T_pred")
-    elif passed_intrinsics:
-        print("[Mode] auto: images and K only, no pose prior")
-        print("[Mode] Export the model's view-0 poses, scale, K, and cloud")
-    else:
-        print("[Mode] auto: images only, no K and no pose prior")
-        print("[Mode] Export the model's view-0 poses, scale, K, and cloud")
 
     loaded_images: List[np.ndarray] = []
     image_sizes: List[Tuple[int, int]] = []
@@ -468,26 +515,29 @@ def run_calibration(
         height, width = rgb.shape[:2]
         image_sizes.append((width, height))
         view["original_wh"] = (width, height)
+        if not ignore_depth_inputs:
+            view["depth_z"] = load_depth_z(view["depth_path"], (height, width))
 
     target_wh = shared_network_resolution(image_sizes)
-    print(f"[Preprocess] Network resolution {target_wh[0]}x{target_wh[1]} (W x H)")
+    print(f"Preprocessing to {target_wh[0]}x{target_wh[1]} (W x H)")
 
     raw_views = []
     for view, rgb in zip(views, loaded_images):
-        view_dict: Dict[str, Any] = {
-            "img": torch.from_numpy(rgb),
-            "is_metric_scale": torch.tensor([True]),
-        }
-        if view["intrinsics"] is not None:
+        view_dict: Dict[str, Any] = {"img": torch.from_numpy(rgb)}
+        if not ignore_calibration_inputs:
             view_dict["intrinsics"] = torch.from_numpy(
                 view["intrinsics"].astype(np.float32)
             )
-        if use_pose_prior:
+        if not ignore_depth_inputs:
+            view_dict["depth_z"] = torch.from_numpy(view["depth_z"])
+        if not ignore_pose_inputs:
             view_dict["camera_poses"] = torch.from_numpy(view["c2w"].astype(np.float32))
+        if not ignore_depth_inputs or not ignore_pose_inputs:
+            view_dict["is_metric_scale"] = torch.tensor([True])
         raw_views.append(view_dict)
     processed_views = preprocess_inputs(raw_views, verbose=False)
 
-    if passed_intrinsics:
+    if not ignore_calibration_inputs:
         for view, processed in zip(views, processed_views):
             expected = _input_k_at_network_resolution(
                 view["intrinsics"], view["original_wh"], target_wh
@@ -499,19 +549,21 @@ def run_calibration(
                     "preprocess_inputs. Refusing to scale fx, fy, cx, cy back to the photo."
                 )
 
+    print("Running MapAnything inference...")
     with torch.inference_mode():
         outputs = model.infer(
             processed_views,
             memory_efficient_inference=True,
             minibatch_size=minibatch_size,
-            use_amp=use_amp,
-            amp_dtype=amp_dtype,
+            use_amp=True,
+            amp_dtype="bf16",
             apply_mask=True,
             mask_edges=True,
-            ignore_calibration_inputs=False,
-            ignore_depth_inputs=True,
-            ignore_pose_inputs=not use_pose_prior,
-            ignore_pose_scale_inputs=not use_pose_prior,
+            ignore_calibration_inputs=ignore_calibration_inputs,
+            ignore_depth_inputs=ignore_depth_inputs,
+            ignore_pose_inputs=ignore_pose_inputs,
+            ignore_depth_scale_inputs=ignore_depth_scale_inputs,
+            ignore_pose_scale_inputs=ignore_pose_scale_inputs,
         )
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -524,38 +576,25 @@ def run_calibration(
             for pred in outputs
         ],
         axis=0,
-    )
-    if use_pose_prior:
-        world_poses = map_predicted_poses_to_world(pred_poses, views[0]["c2w"])
-    else:
-        world_poses = pred_poses.astype(np.float64)
+    ).astype(np.float64)
     metric_scales = [_metric_scale(pred) for pred in outputs]
-    anchor_name = views[0]["image_path"].name
     print(
-        f"[Poses] View 0 '{anchor_name}'. "
+        f"View 0 '{views[0]['image_path'].name}'. "
         f"Predicted translation {pred_poses[0][:3, 3].round(4).tolist()}. "
         f"Metric scale {metric_scales[0]:.6f}"
     )
-    for view, pose in zip(views, world_poses):
+    for view, pose in zip(views, pred_poses):
         center = pose[:3, 3]
-        if use_pose_prior:
-            delta = center - view["c2w"][:3, 3]
-            print(
-                f"  calibrated {view['image_path'].name}: "
-                f"xyz=({center[0]:.3f}, {center[1]:.3f}, {center[2]:.3f})  "
-                f"shift={float(np.linalg.norm(delta)):.3f} m from input"
-            )
-        else:
-            print(
-                f"  view-0 {view['image_path'].name}: "
-                f"xyz=({center[0]:.3f}, {center[1]:.3f}, {center[2]:.3f})"
-            )
+        print(
+            f"  {view['image_path'].name}: "
+            f"xyz=({center[0]:.3f}, {center[1]:.3f}, {center[2]:.3f})"
+        )
 
     all_points: List[np.ndarray] = []
     all_colors: List[np.ndarray] = []
     camera_records: List[Dict[str, Any]] = []
 
-    for view_index, (view, pred, c2w_np) in enumerate(zip(views, outputs, world_poses)):
+    for view, pred, c2w_np, metric_scale in zip(views, outputs, pred_poses, metric_scales):
         depth_z = pred["depth_z"][0].squeeze(-1)
         intrinsics_view = pred["intrinsics"][0]
         mask = pred["mask"][0].squeeze(-1).bool()
@@ -606,8 +645,6 @@ def run_calibration(
         w2c = np.linalg.inv(c2w_np)
         network_intr = _matrix_to_intrinsics_dict(k_network)
         original_intr = _matrix_to_intrinsics_dict(k_original)
-        latent_pose = pred_poses[view_index]
-        metric_scale = metric_scales[view_index]
 
         camera_records.append(
             {
@@ -639,13 +676,6 @@ def run_calibration(
                 "depth": depth_rel,
             }
         )
-        if use_pose_prior:
-            camera_records[-1]["latentCameraToWorld"] = _mat4_to_column_major_list(
-                latent_pose
-            )
-            camera_records[-1]["inputCameraToWorld"] = _mat4_to_column_major_list(
-                view["c2w"]
-            )
         print(
             f"  {view['image_path'].name}: "
             f"{len(pts_np):,} points, "
@@ -673,62 +703,47 @@ def run_calibration(
         verbose=True,
     )
 
-    if use_pose_prior:
-        comment = (
-            "condition: JSON poses were injected and no depth was passed. "
-            "cameraToWorld is T_gt_anchor @ inv(T_pred_0) @ T_pred_i. "
-            "metricScale and intrinsics are the model outputs. "
-            "intrinsicsNetwork is the K used to unproject the depth map (s = Z). "
-            "intrinsicsImage is that K mapped back onto the original photo. "
-            "inputCameraToWorld is the pose that was conditioned on."
-        )
-        convention = {
-            "frame": "arkitWorld",
-            "cameraAxes": "opencvRDF",
-            "axes": (
-                "world: ARKit world (+Y up, meters); "
-                "camera: OpenCV RDF (+X right, +Y down, +Z forward)"
-            ),
-            "units": "meters",
-            "matrixOrder": "columnMajor",
-            "projection": "s [u, v, 1]^T = K [X, Y, Z]^T with s = Z",
-        }
-        source = {
-            "mode": "condition",
-            "poseMap": "T_gt_anchor @ inv(T_pred_0) @ T_pred_i",
-            "anchorImage": anchor_name,
-            "input": str(input_dir),
-            "maxDepthMeters": max_depth,
-        }
-    else:
-        if passed_intrinsics:
-            auto_inputs = "images and K only. No pose prior."
-        else:
-            auto_inputs = "images only. No K and no pose prior."
-        comment = (
-            f"auto: {auto_inputs} "
-            "cameraToWorld is the model's view-0 pose. "
-            "metricScale and intrinsics are the model outputs. "
-            "intrinsicsNetwork is the K used to unproject the depth map (s = Z). "
-            "intrinsicsImage is that K mapped back onto the original photo."
-        )
-        convention = {
-            "frame": "view0World",
-            "cameraAxes": "opencvRDF",
-            "axes": (
-                "world: MapAnything view-0 frame (first camera near the origin, meters); "
-                "camera: OpenCV RDF (+X right, +Y down, +Z forward)"
-            ),
-            "units": "meters",
-            "matrixOrder": "columnMajor",
-            "projection": "s [u, v, 1]^T = K [X, Y, Z]^T with s = Z",
-        }
-        source = {
-            "mode": "auto",
-            "poseMap": "predicted view-0 camera_poses",
-            "input": str(input_dir),
-            "maxDepthMeters": max_depth,
-        }
+    used = ["images"]
+    if not ignore_calibration_inputs:
+        used.append("K")
+    if not ignore_depth_inputs:
+        used.append("depth")
+    if not ignore_pose_inputs:
+        used.append("poses")
+    if not ignore_depth_scale_inputs:
+        used.append("metric depth scale")
+    if not ignore_pose_scale_inputs:
+        used.append("metric pose scale")
+    comment = (
+        "Passed " + ", ".join(used) + ". "
+        "cameraToWorld is the model's predicted view-0 pose. "
+        "metricScale is already applied to the cameraToWorld translation; "
+        "do not multiply the pose by metricScale again. "
+        "intrinsics are the model outputs. "
+        "intrinsicsNetwork is the K used to unproject the depth map (s = Z). "
+        "intrinsicsImage is that K mapped back onto the original photo."
+    )
+    convention = {
+        "frame": "view0World",
+        "cameraAxes": "opencvRDF",
+        "axes": (
+            "world: MapAnything view-0 frame (first camera near the origin, meters); "
+            "camera: OpenCV RDF (+X right, +Y down, +Z forward)"
+        ),
+        "units": "meters",
+        "metricScale": "already applied to the cameraToWorld translation",
+        "matrixOrder": "columnMajor",
+        "projection": "s [u, v, 1]^T = K [X, Y, Z]^T with s = Z",
+    }
+    source = {
+        "input": str(input_dir),
+        "intrinsics": not ignore_calibration_inputs,
+        "depth": not ignore_depth_inputs,
+        "poses": not ignore_pose_inputs,
+        "depthScale": not ignore_depth_scale_inputs,
+        "poseScale": not ignore_pose_scale_inputs,
+        "maxDepthMeters": max_depth,
+    }
     cameras_payload = {
         "comment": comment,
         "convention": convention,
@@ -748,20 +763,10 @@ def run_calibration(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Reconstruct any number of perspective images. "
-            "auto uses the model with no pose prior. "
-            "condition injects the JSON poses and saves the refined cameras."
+            "Reconstruct any number of perspective images with MapAnything. "
+            "By default passes images, K, depth, and poses from the input folder. "
+            "Exports the model's view-0 cameras."
         )
-    )
-    parser.add_argument(
-        "--mode",
-        required=True,
-        choices=["auto", "condition"],
-        help=(
-            "auto = no pose prior; images and K when a scene JSON is present, "
-            "images only when it is not; export the model's view-0 cameras; "
-            "condition = inject JSON poses, export T_gt_anchor @ inv(T_pred_0) @ T_pred"
-        ),
     )
     parser.add_argument(
         "--input",
@@ -769,8 +774,7 @@ def main() -> None:
         nargs="+",
         required=True,
         help=(
-            "Folder of images. auto can run with only the images. "
-            "condition needs {scene_id}_{img_id} images and each scene's "
+            "Folder of {scene_id}_{img_id} images, matching .npy depth, and "
             "*_poses_world_opencv_rdf.json. At least two images."
         ),
     )
@@ -797,13 +801,43 @@ def main() -> None:
         "--max_depth",
         type=float,
         default=50.0,
-        help="Maximum depth cutoff in meters (default: 25).",
+        help="Maximum depth cutoff in meters (default: 50).",
     )
     parser.add_argument(
         "--minibatch_size",
         type=int,
         default=1,
         help="Minibatch size for memory-efficient head inference (default: 1).",
+    )
+    parser.add_argument(
+        "--ignore_calibration_inputs",
+        action="store_true",
+        default=False,
+        help="Do not pass K from the pose JSON.",
+    )
+    parser.add_argument(
+        "--ignore_depth_inputs",
+        action="store_true",
+        default=False,
+        help="Do not pass the sibling .npy depth.",
+    )
+    parser.add_argument(
+        "--ignore_pose_inputs",
+        action="store_true",
+        default=False,
+        help="Do not pass cameraToWorld from the pose JSON.",
+    )
+    parser.add_argument(
+        "--ignore_depth_scale_inputs",
+        action="store_true",
+        default=False,
+        help="Do not tell the model that the depth is metric.",
+    )
+    parser.add_argument(
+        "--ignore_pose_scale_inputs",
+        action="store_true",
+        default=False,
+        help="Do not tell the model that the poses are metric.",
     )
     parser.add_argument(
         "--apache",
@@ -821,13 +855,17 @@ def main() -> None:
     run_calibration(
         input_dir=Path(_join_path_args(args.input)),
         output_dir=Path(_join_path_args(args.output)),
-        mode=args.mode,
         voxel_size=None if args.dense else args.voxel_size,
         dense=args.dense,
         max_depth=args.max_depth,
         minibatch_size=args.minibatch_size,
         model_name=model_name,
         device=args.device,
+        ignore_calibration_inputs=args.ignore_calibration_inputs,
+        ignore_depth_inputs=args.ignore_depth_inputs,
+        ignore_pose_inputs=args.ignore_pose_inputs,
+        ignore_depth_scale_inputs=args.ignore_depth_scale_inputs,
+        ignore_pose_scale_inputs=args.ignore_pose_scale_inputs,
     )
 
 
