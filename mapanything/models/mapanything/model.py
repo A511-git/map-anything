@@ -653,13 +653,18 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                             filtered_ckpt[ckpt_key] = ckpt_value
                 print(self.load_state_dict(filtered_ckpt, strict=False))
 
-    def _encode_n_views(self, views):
+    def _encode_n_views(self, views, dino_batch=None):
         """
-        Encode all the input views (batch of images) in a single forward pass.
+        Encode all the input views (batch of images).
         Assumes all the input views have the same image shape, batch size, and data normalization type.
+
+        DINOv2 does not mix images along the batch axis, so slicing the concatenated
+        batch and concatenating features preserves the single-forward result.
 
         Args:
             views (List[dict]): List of dictionaries containing the input views' images and instance information.
+            dino_batch (int): Number of images per DINOv2 forward. None, values below 1,
+                or a value covering the full batch encode every view in one forward.
 
         Returns:
             A tuple containing:
@@ -670,21 +675,35 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         data_norm_type = views[0]["data_norm_type"][0]
         imgs_list = [view["img"] for view in views]
         all_imgs_across_views = torch.cat(imgs_list, dim=0)
-        encoder_input = ViTEncoderInput(
-            image=all_imgs_across_views, data_norm_type=data_norm_type
-        )
-        encoder_output = self.encoder(encoder_input)
-        all_encoder_features_across_views = encoder_output.features.chunk(
-            num_views, dim=0
-        )
-        all_encoder_registers_across_views = None
-        if (
-            self.use_register_tokens_from_encoder
-            and encoder_output.registers is not None
-        ):
-            all_encoder_registers_across_views = encoder_output.registers.chunk(
-                num_views, dim=0
+        batch_count = all_imgs_across_views.shape[0]
+
+        if dino_batch is None or dino_batch < 1 or dino_batch >= batch_count:
+            encoder_input = ViTEncoderInput(
+                image=all_imgs_across_views, data_norm_type=data_norm_type
             )
+            encoder_output = self.encoder(encoder_input)
+            features = encoder_output.features
+            registers = encoder_output.registers
+        else:
+            feature_chunks = []
+            register_chunks = []
+            for start in range(0, batch_count, dino_batch):
+                encoder_input = ViTEncoderInput(
+                    image=all_imgs_across_views[start : start + dino_batch],
+                    data_norm_type=data_norm_type,
+                )
+                encoder_output = self.encoder(encoder_input)
+                feature_chunks.append(encoder_output.features)
+                if encoder_output.registers is not None:
+                    register_chunks.append(encoder_output.registers)
+                empty_cache(self.device)
+            features = torch.cat(feature_chunks, dim=0)
+            registers = torch.cat(register_chunks, dim=0) if register_chunks else None
+
+        all_encoder_features_across_views = features.chunk(num_views, dim=0)
+        all_encoder_registers_across_views = None
+        if self.use_register_tokens_from_encoder and registers is not None:
+            all_encoder_registers_across_views = registers.chunk(num_views, dim=0)
 
         return all_encoder_features_across_views, all_encoder_registers_across_views
 
@@ -1531,7 +1550,13 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
 
         return dense_final_outputs, pose_final_outputs, scale_final_output
 
-    def forward(self, views, memory_efficient_inference=False, minibatch_size=None):
+    def forward(
+        self,
+        views,
+        memory_efficient_inference=False,
+        minibatch_size=None,
+        dino_batch=None,
+    ):
         """
         Forward pass performing the following operations:
         1. Encodes the N input views (images).
@@ -1557,6 +1582,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                                     "is_metric_scale" (tensor): Boolean tensor indicating whether the geometric inputs are in metric scale or not. Tensor of shape (B, 1).
             memory_efficient_inference (bool): Whether to use memory efficient inference or not. This runs the dense prediction head (the memory bottleneck) in a memory efficient manner. Default is False.
             minibatch_size (int): Optional fixed minibatch size for memory-efficient inference. If provided, uses the specified minibatch size instead of computing it adaptively based on available GPU memory. Defaults to None (adaptive).
+            dino_batch (int): Number of images per DINOv2 forward. None encodes every view in one forward. The multi-view transformer still sees all views.
 
         Returns:
             List[dict]: A list containing the final outputs for all N views.
@@ -1568,7 +1594,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
 
         # Run the image encoder on all the input views
         all_encoder_features_across_views, all_encoder_registers_across_views = (
-            self._encode_n_views(views)
+            self._encode_n_views(views, dino_batch=dino_batch)
         )
 
         # Encode the optional geometric inputs and fuse with the encoded features from the N input views
@@ -2046,6 +2072,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         use_multiview_confidence: bool = False,
         multiview_conf_depth_abs_thresh: float = 0.02,
         multiview_conf_depth_rel_thresh: float = 0.02,
+        dino_batch: int = None,
     ) -> List[Dict[str, torch.Tensor]]:
         """
         User-friendly inference with strict input validation and automatic conversion.
@@ -2090,6 +2117,8 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 Defaults to 0.02.
             multiview_conf_depth_rel_thresh: Relative depth threshold for multi-view confidence inlier matching.
                 Defaults to 0.02.
+            dino_batch: Number of images per DINOv2 forward. None encodes every view in one forward.
+                The multi-view transformer still sees all views. Defaults to None.
 
         IMPORTANT CONSTRAINTS:
         - Cannot provide both 'intrinsics' and 'ray_directions' (they represent the same information)
@@ -2166,6 +2195,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 processed_views,
                 memory_efficient_inference=memory_efficient_inference,
                 minibatch_size=minibatch_size,
+                dino_batch=dino_batch,
             )
 
         # Post-process the model outputs (including multi-view confidence if requested)

@@ -445,6 +445,7 @@ def run_calibration(
     dense: bool = False,
     max_depth: Optional[float] = 50.0,
     minibatch_size: int = 1,
+    dino_batch: Optional[int] = None,
     model_name: str = "facebook/map-anything",
     device: Optional[str] = None,
     ignore_calibration_inputs: bool = False,
@@ -575,12 +576,17 @@ def run_calibration(
                     "preprocess_inputs. Refusing to scale fx, fy, cx, cy back to the photo."
                 )
 
-    print("Running MapAnything inference...")
+    if dino_batch is None:
+        dino_note = "all views at once"
+    else:
+        dino_note = str(dino_batch)
+    print(f"Running MapAnything inference... (dino_batch={dino_note})")
     with torch.inference_mode():
         outputs = model.infer(
             processed_views,
             memory_efficient_inference=True,
             minibatch_size=minibatch_size,
+            dino_batch=dino_batch,
             use_amp=True,
             amp_dtype="bf16",
             apply_mask=True,
@@ -837,6 +843,16 @@ def main() -> None:
         help="Minibatch size for memory-efficient head inference (default: 1).",
     )
     parser.add_argument(
+        "--dino_batch",
+        type=int,
+        default=None,
+        help=(
+            "Number of images per DINOv2 forward. "
+            "Omit to encode every view at once. "
+            "Does not chunk the multi-view transformer."
+        ),
+    )
+    parser.add_argument(
         "--ignore_calibration_inputs",
         action="store_true",
         default=False,
@@ -887,6 +903,8 @@ def main() -> None:
         help="Inference device ('cuda', 'cpu', or auto-detect).",
     )
     args = parser.parse_args()
+    if args.dino_batch is not None and args.dino_batch < 1:
+        parser.error("--dino_batch must be >= 1")
     model_name = "facebook/map-anything-apache" if args.apache else "facebook/map-anything"
     run_calibration(
         input_dir=Path(_join_path_args(args.input)),
@@ -895,6 +913,7 @@ def main() -> None:
         dense=args.dense,
         max_depth=args.max_depth,
         minibatch_size=args.minibatch_size,
+        dino_batch=args.dino_batch,
         model_name=model_name,
         device=args.device,
         ignore_calibration_inputs=args.ignore_calibration_inputs,
