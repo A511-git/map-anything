@@ -26,6 +26,10 @@ Usage:
         --input C:\\Users\\A-511\\Downloads\\single_face ^
         --output output/single_face_images ^
         --ignore_calibration_inputs --ignore_depth_inputs --ignore_pose_inputs
+    python scripts/calibrate_n_perspective_images.py ^
+        --input C:\\Users\\A-511\\Downloads\\single_face ^
+        --output output/single_face_corrected_poses ^
+        --correct_pose
 """
 
 from __future__ import annotations
@@ -48,6 +52,16 @@ from PIL import Image
 
 POSE_JSON_SUFFIX = "_poses_world_opencv_rdf.json"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+# Stored camera +X/+Y are rolled 90 deg from the portrait image. Columns are
+# the stored-frame coordinates of image +X, +Y, +Z. Translation is unchanged.
+POSE_AXIS_CORRECTION = np.array(
+    [
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ],
+    dtype=np.float64,
+)
 
 
 def natural_sort_key(value: str) -> list:
@@ -117,6 +131,13 @@ def _views_from_images(images: List[Path], input_dir: Path) -> List[Dict[str, An
         _make_view(image_path, scene_id=None, frame_index=None, intrinsics=None, c2w=None)
         for image_path in images
     ]
+
+
+def _correct_pose_axes(c2w: np.ndarray) -> np.ndarray:
+    """Right-multiply the rotation so camera axes match the portrait image."""
+    rolled = np.array(c2w, dtype=np.float64, copy=True)
+    rolled[:3, :3] = c2w[:3, :3] @ POSE_AXIS_CORRECTION
+    return rolled
 
 
 def _depth_file(image_path: Path) -> Optional[Path]:
@@ -431,6 +452,7 @@ def run_calibration(
     ignore_pose_inputs: bool = False,
     ignore_depth_scale_inputs: bool = False,
     ignore_pose_scale_inputs: bool = False,
+    correct_pose: bool = False,
 ) -> None:
     import torch
     from mapanything.models import MapAnything
@@ -444,6 +466,10 @@ def run_calibration(
         from reconstruct_from_posed_images_v3 import export_point_cloud
 
     views = discover_views(input_dir)
+    if correct_pose and not ignore_pose_inputs:
+        for view in views:
+            if view["c2w"] is not None:
+                view["c2w"] = _correct_pose_axes(view["c2w"])
     if not ignore_depth_inputs and ignore_calibration_inputs:
         raise ValueError(
             "Depth input requires intrinsics. "
@@ -479,7 +505,7 @@ def run_calibration(
         "Model inputs: "
         f"K={'off' if ignore_calibration_inputs else 'on'}, "
         f"depth={'off' if ignore_depth_inputs else 'on'}, "
-        f"poses={'off' if ignore_pose_inputs else 'on'}, "
+        f"poses={'off' if ignore_pose_inputs else ('corrected' if correct_pose else 'on')}, "
         f"depth scale={'off' if ignore_depth_scale_inputs else 'on'}, "
         f"pose scale={'off' if ignore_pose_scale_inputs else 'on'}"
     )
@@ -740,6 +766,7 @@ def run_calibration(
         "intrinsics": not ignore_calibration_inputs,
         "depth": not ignore_depth_inputs,
         "poses": not ignore_pose_inputs,
+        "poseAxesCorrected": bool(correct_pose and not ignore_pose_inputs),
         "depthScale": not ignore_depth_scale_inputs,
         "poseScale": not ignore_pose_scale_inputs,
         "maxDepthMeters": max_depth,
@@ -828,6 +855,15 @@ def main() -> None:
         help="Do not pass cameraToWorld from the pose JSON.",
     )
     parser.add_argument(
+        "--correct_pose",
+        action="store_true",
+        default=False,
+        help=(
+            "Roll cameraToWorld so +X is image-right and +Y is image-down. "
+            "The camera center stays. Intrinsics and field of view are not changed."
+        ),
+    )
+    parser.add_argument(
         "--ignore_depth_scale_inputs",
         action="store_true",
         default=False,
@@ -864,6 +900,7 @@ def main() -> None:
         ignore_calibration_inputs=args.ignore_calibration_inputs,
         ignore_depth_inputs=args.ignore_depth_inputs,
         ignore_pose_inputs=args.ignore_pose_inputs,
+        correct_pose=args.correct_pose,
         ignore_depth_scale_inputs=args.ignore_depth_scale_inputs,
         ignore_pose_scale_inputs=args.ignore_pose_scale_inputs,
     )
