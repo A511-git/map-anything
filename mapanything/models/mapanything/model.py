@@ -7,6 +7,7 @@
 MapAnything model class defined using UniCeption modules.
 """
 
+import sys
 from functools import partial
 from typing import Any, Callable, Dict, List, Tuple, Type, Union
 
@@ -759,12 +760,48 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             )
         return torch.cat(feature_chunks, dim=0)
 
-    def _install_block_shuttle(self, info_sharing, compute_device, hooks):
+    # SwiGLU w12 on the full 183-view sequence allocates 183 * 1369 * 8192 * 2
+    # bytes (3.83 GiB). The MLP is pointwise, so a token chunk is the same result.
+    _MLP_CHUNK_BUDGET_BYTES = 128 * 1024 * 1024
+
+    def _pointwise_out_features(self, mlp):
+        """Widest pointwise linear in an MLP. None when the module is not one of ours."""
+        if mlp is None:
+            return None
+        linear = getattr(mlp, "w12", None)
+        if linear is None:
+            linear = getattr(mlp, "fc1", None)
+        out_features = getattr(linear, "out_features", None)
+        if out_features is None:
+            return None
+        return int(out_features)
+
+    def _run_pointwise_chunked(self, original, x, out_features):
         """
-        Keep one transformer block on the compute device at a time.
-        The original info_sharing forward still runs. Positional tables and
-        the final norm stay on the compute device. Hooks are appended as they
-        are registered so a failure still removes them.
+        Run a token-wise MLP in slices along every axis except the channel axis.
+        Attention is not touched. Each token is the same matmul it would have been
+        in one shot.
+        """
+        if not torch.is_tensor(x) or x.ndim < 2:
+            return original(x)
+        channels = x.shape[-1]
+        flat = x.reshape(-1, channels)
+        token_bytes = out_features * flat.element_size()
+        token_chunk = max(1, self._MLP_CHUNK_BUDGET_BYTES // max(token_bytes, 1))
+        if flat.shape[0] <= token_chunk:
+            return original(x)
+        pieces = []
+        for start in range(0, flat.shape[0], token_chunk):
+            pieces.append(original(flat[start : start + token_chunk]))
+        output = torch.cat(pieces, dim=0)
+        return output.reshape(*x.shape[:-1], output.shape[-1])
+
+    def _install_block_shuttle(self, info_sharing, compute_device, hooks, patches):
+        """
+        Keep one transformer block on the compute device at a time, and run each
+        block's MLP in token chunks. The original info_sharing forward still runs.
+        Positional tables and the final norm stay on the compute device. Hooks are
+        appended as they are registered so a failure still removes them.
         """
         blocks = getattr(info_sharing, "self_attention_blocks", None)
         if blocks is None:
@@ -784,14 +821,54 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             hooks.append(block.register_forward_pre_hook(pre_hook))
             hooks.append(block.register_forward_hook(post_hook))
 
+            mlp = getattr(block, "mlp", None)
+            out_features = self._pointwise_out_features(mlp)
+            if mlp is None or out_features is None:
+                continue
+            original = mlp.forward
+
+            def chunked_forward(x, _orig=original, _out=out_features):
+                return self._run_pointwise_chunked(_orig, x, _out)
+
+            mlp.forward = chunked_forward
+            patches.append((mlp, original))
+        if patches:
+            budget_mib = self._MLP_CHUNK_BUDGET_BYTES // (1024 * 1024)
+            print(f"Chunking transformer MLP intermediates to <= {budget_mib} MiB")
+
     def _remove_hooks(self, hooks):
         while hooks:
             hooks.pop().remove()
 
-    def _restore_offload(self, parked, hooks, compute_device):
-        """Put every parked module back, including after an OOM."""
+    def _restore_mlp_forwards(self, patches):
+        while patches:
+            mlp, original = patches.pop()
+            mlp.forward = original
+
+    def _restore_offload(self, parked, hooks, patches, compute_device):
+        """
+        Put parked modules back on the compute device.
+
+        A failed forward still holds its activations. Moving the weights back
+        then raises a second OOM and hides the real one, so on that path the
+        modules stay on CPU.
+        """
         self._remove_hooks(hooks)
+        self._restore_mlp_forwards(patches)
         if not parked:
+            return
+        if sys.exc_info()[0] is not None:
+            # Cleanup must not raise. A second OOM here would replace the real one.
+            for module in parked:
+                try:
+                    module.to("cpu")
+                except Exception:
+                    pass
+            if compute_device.type == "cuda":
+                try:
+                    empty_cache(compute_device)
+                except Exception:
+                    pass
             return
         for module in parked:
             module.to(compute_device)
@@ -1722,6 +1799,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         )
         parked = []
         hooks = []
+        patches = []
         try:
             return self._forward_body(
                 views,
@@ -1732,9 +1810,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 compute_device=compute_device,
                 parked=parked,
                 hooks=hooks,
+                patches=patches,
             )
         finally:
-            self._restore_offload(parked, hooks, compute_device)
+            self._restore_offload(parked, hooks, patches, compute_device)
 
     def _forward_body(
         self,
@@ -1746,6 +1825,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         compute_device=None,
         parked=None,
         hooks=None,
+        patches=None,
     ):
         """
         Forward pass performing the following operations:
@@ -1785,6 +1865,8 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             parked = []
         if hooks is None:
             hooks = []
+        if patches is None:
+            patches = []
 
         # Get input shape of the images, number of views, and batch size per view
         batch_size_per_view, _, height, width = views[0]["img"].shape
@@ -1836,7 +1918,11 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         if cpu_offload:
             # Prologue parameters stay on the compute device. Blocks shuttle one at a time.
             self.info_sharing.to(compute_device)
-            self._install_block_shuttle(self.info_sharing, compute_device, hooks)
+            self._install_block_shuttle(
+                self.info_sharing, compute_device, hooks, patches
+            )
+            # The parked blocks leave a fragmented cache. Release it before attention.
+            empty_cache(compute_device)
         if self.info_sharing_return_type == "no_intermediate_features":
             final_info_sharing_multi_view_feat = self.info_sharing(info_sharing_input)
         elif self.info_sharing_return_type == "intermediate_features":

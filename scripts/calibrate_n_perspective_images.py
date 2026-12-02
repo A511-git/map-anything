@@ -864,7 +864,8 @@ def main() -> None:
         default=False,
         help=(
             "Park finished submodules on CPU between stages. "
-            "Inference only. The feature maps stay on the GPU for the transformer."
+            "Inference only. The feature maps stay on the GPU for the transformer. "
+            "The transformer MLP runs in token chunks; attention is unchanged."
         ),
     )
     parser.add_argument(
