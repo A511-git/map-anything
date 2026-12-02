@@ -796,7 +796,105 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         output = torch.cat(pieces, dim=0)
         return output.reshape(*x.shape[:-1], output.shape[-1])
 
-    def _install_block_shuttle(self, info_sharing, compute_device, hooks, patches):
+    def _move_tensor_list_inplace(self, tensors, device):
+        """Replace every tensor in a list. The list object stays the same."""
+        if not tensors or not torch.is_tensor(tensors[0]):
+            return
+        if tensors[0].device == device:
+            return
+        tensors[:] = [tensor.detach().to(device) for tensor in tensors]
+
+    def _move_view_tensors(self, views, device):
+        """Move the large per-view inputs. Pose vectors are small and stay put."""
+        for view in views:
+            for key in ("img", "ray_directions_cam", "depth_along_ray"):
+                value = view.get(key)
+                if torch.is_tensor(value) and value.device != device:
+                    view[key] = value.detach().to(device)
+
+    def _park_transformer_inputs(self, views, feature_lists):
+        """
+        The transformer has already copied these into its token sequence.
+        The dense head reads the fused maps again after attention, so the list
+        objects stay and only the storage moves.
+        """
+        cpu = torch.device("cpu")
+        self._move_view_tensors(views, cpu)
+        for feature_list in feature_lists:
+            if feature_list is not None:
+                self._move_tensor_list_inplace(feature_list, cpu)
+
+    def _restore_transformer_inputs(self, views, feature_lists, device):
+        self._move_view_tensors(views, device)
+        for feature_list in feature_lists:
+            if feature_list is not None:
+                self._move_tensor_list_inplace(feature_list, device)
+
+    def _attention_forward_releasing_qkv(self, attn, x, xpos=None):
+        """
+        Same attention math as UniCeption. q, k, and v are views of one buffer
+        about three times the token sequence. Drop that buffer before the
+        output projection, which needs another full copy of the sequence.
+        """
+        batch, tokens, _channels = x.shape
+        qkv = (
+            attn.qkv(x)
+            .reshape(batch, tokens, 3, attn.num_heads, attn.head_dim)
+            .permute(2, 0, 3, 1, 4)
+        )
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        q, k = attn.q_norm(q), attn.k_norm(k)
+
+        if attn.custom_positional_encoding is not None:
+            if xpos is None:
+                raise ValueError(
+                    "Positions of tokens (xpos) are a required input when using custom positional encoding"
+                )
+            q = attn.custom_positional_encoding(q, xpos)
+            k = attn.custom_positional_encoding(k, xpos)
+
+        if attn.use_scalable_softmax:
+            q = q * torch.log(torch.tensor(tokens, device=q.device))
+
+        if attn.use_entropy_scaling:
+            scaling_factor = torch.sqrt(
+                (
+                    attn.entropy_scaling_growth_factor
+                    * torch.log(torch.tensor(tokens, device=q.device))
+                )
+                / torch.log(
+                    torch.tensor(
+                        attn.base_token_count_for_entropy_scaling, device=q.device
+                    )
+                )
+            )
+            q = q * scaling_factor
+
+        if attn.fused_attn:
+            attended = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                dropout_p=(attn.attn_drop.p if attn.training else 0.0),
+                scale=attn.scale,
+            )
+        else:
+            q = q * attn.scale
+            weights = q @ k.transpose(-2, -1)
+            weights = weights.softmax(dim=-1)
+            weights = attn.attn_drop(weights)
+            attended = weights @ v
+            del weights
+
+        attended = attended.transpose(1, 2).reshape(batch, tokens, -1)
+        del q, k, v, qkv
+        projected = attn.proj(attended)
+        del attended
+        return attn.proj_drop(projected)
+
+    def _install_block_shuttle(
+        self, info_sharing, compute_device, hooks, patches, views, feature_lists
+    ):
         """
         Keep one transformer block on the compute device at a time, and run each
         block's MLP in token chunks. The original info_sharing forward still runs.
@@ -808,9 +906,22 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             return
         for block in blocks:
             block.to("cpu")
+        parked_inputs = {"done": False}
         for block in blocks:
-            def pre_hook(mod, inputs, dev=compute_device):
+            def pre_hook(
+                mod,
+                inputs,
+                dev=compute_device,
+                _parked=parked_inputs,
+                _views=views,
+                _features=feature_lists,
+            ):
                 del inputs
+                if not _parked["done"]:
+                    _parked["done"] = True
+                    self._park_transformer_inputs(_views, _features)
+                    if dev.type == "cuda":
+                        empty_cache(dev)
                 mod.to(dev)
 
             def post_hook(mod, inputs, output, dev=compute_device):
@@ -823,27 +934,44 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
 
             mlp = getattr(block, "mlp", None)
             out_features = self._pointwise_out_features(mlp)
-            if mlp is None or out_features is None:
-                continue
-            original = mlp.forward
+            if mlp is not None and out_features is not None:
+                original_mlp = mlp.forward
 
-            def chunked_forward(x, _orig=original, _out=out_features):
-                return self._run_pointwise_chunked(_orig, x, _out)
+                def chunked_forward(x, _orig=original_mlp, _out=out_features):
+                    return self._run_pointwise_chunked(_orig, x, _out)
 
-            mlp.forward = chunked_forward
-            patches.append((mlp, original))
+                mlp.forward = chunked_forward
+                patches.append((mlp, original_mlp))
+
+            attn = getattr(block, "attn", None)
+            if (
+                attn is not None
+                and hasattr(attn, "qkv")
+                and hasattr(attn, "proj")
+                and hasattr(attn, "fused_attn")
+            ):
+                original_attn = attn.forward
+
+                def attention_forward(x, xpos=None, _attn=attn):
+                    return self._attention_forward_releasing_qkv(_attn, x, xpos)
+
+                attn.forward = attention_forward
+                patches.append((attn, original_attn))
         if patches:
             budget_mib = self._MLP_CHUNK_BUDGET_BYTES // (1024 * 1024)
-            print(f"Chunking transformer MLP intermediates to <= {budget_mib} MiB")
+            print(
+                f"Chunking transformer MLP intermediates to <= {budget_mib} MiB; "
+                "releasing attention QKV before the output projection"
+            )
 
     def _remove_hooks(self, hooks):
         while hooks:
             hooks.pop().remove()
 
-    def _restore_mlp_forwards(self, patches):
+    def _restore_patched_forwards(self, patches):
         while patches:
-            mlp, original = patches.pop()
-            mlp.forward = original
+            module, original = patches.pop()
+            module.forward = original
 
     def _restore_offload(self, parked, hooks, patches, compute_device):
         """
@@ -854,7 +982,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         modules stay on CPU.
         """
         self._remove_hooks(hooks)
-        self._restore_mlp_forwards(patches)
+        self._restore_patched_forwards(patches)
         if not parked:
             return
         if sys.exc_info()[0] is not None:
@@ -1908,6 +2036,19 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
 
         # Combine all images into view-centric representation
         # Output is a list containing the encoded features for all N views after information sharing.
+        # chunk() returns a tuple. Offload replaces the tensors in place, so it has to be a list
+        # before info_sharing captures the same object.
+        if cpu_offload:
+            if not isinstance(all_encoder_features_across_views, list):
+                all_encoder_features_across_views = list(
+                    all_encoder_features_across_views
+                )
+            if all_encoder_registers_across_views is not None and not isinstance(
+                all_encoder_registers_across_views, list
+            ):
+                all_encoder_registers_across_views = list(
+                    all_encoder_registers_across_views
+                )
         info_sharing_input = MultiViewTransformerInput(
             features=all_encoder_features_across_views,
             additional_input_tokens_per_view=all_encoder_registers_across_views,
@@ -1918,8 +2059,16 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         if cpu_offload:
             # Prologue parameters stay on the compute device. Blocks shuttle one at a time.
             self.info_sharing.to(compute_device)
+            feature_lists = [all_encoder_features_across_views]
+            if all_encoder_registers_across_views is not None:
+                feature_lists.append(all_encoder_registers_across_views)
             self._install_block_shuttle(
-                self.info_sharing, compute_device, hooks, patches
+                self.info_sharing,
+                compute_device,
+                hooks,
+                patches,
+                views,
+                feature_lists,
             )
             # The parked blocks leave a fragmented cache. Release it before attention.
             empty_cache(compute_device)
@@ -1934,6 +2083,14 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             self._remove_hooks(hooks)
             self._park(self.info_sharing, parked, compute_device)
             empty_cache(compute_device)
+            # The dense head reads the fused maps. Images can stay on CPU until the head is done.
+            self._move_tensor_list_inplace(
+                all_encoder_features_across_views, compute_device
+            )
+            if all_encoder_registers_across_views is not None:
+                self._move_tensor_list_inplace(
+                    all_encoder_registers_across_views, compute_device
+                )
 
         if self.pred_head_type == "linear":
             # Stack the features for all views
@@ -2311,6 +2468,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 for i in range(num_views):
                     res[i]["non_ambiguous_mask"] = output_masks_per_view[i]
                     res[i]["non_ambiguous_mask_logits"] = output_mask_logits_per_view[i]
+
+        if cpu_offload and compute_device is not None:
+            # Postprocess reads the photos and rays. They were parked during attention.
+            self._move_view_tensors(views, compute_device)
 
         return res
 
