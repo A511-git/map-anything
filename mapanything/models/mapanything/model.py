@@ -707,6 +707,97 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
 
         return all_encoder_features_across_views, all_encoder_registers_across_views
 
+    def _prediction_modules(self):
+        """Prediction heads and adaptors. Parked while the transformer runs."""
+        modules = []
+        for name in (
+            "dense_head",
+            "dense_adaptor",
+            "scale_head",
+            "scale_adaptor",
+            "pose_head",
+            "pose_adaptor",
+        ):
+            module = getattr(self, name, None)
+            if module is not None:
+                modules.append(module)
+        return modules
+
+    def _park(self, module, parked, compute_device):
+        """Move a finished module to CPU. Restoration happens in _restore_offload."""
+        del compute_device
+        if module is None:
+            return
+        module.to("cpu")
+        parked.append(module)
+
+    def _move_result(self, output, device):
+        """Move tensor fields of a prediction-head result onto device."""
+        moved = {}
+        for key, value in output.__dict__.items():
+            if torch.is_tensor(value):
+                moved[key] = value.to(device)
+            else:
+                moved[key] = value
+        return output.__class__(**moved)
+
+    def _run_dense_encoder(self, encoder, data, dino_batch):
+        """
+        Run a per-sample dense encoder. dino_batch slices the batch and
+        concatenates features in the same order. These encoders do not mix
+        samples along the batch axis.
+        """
+        batch_count = data.shape[0]
+        if dino_batch is None or dino_batch < 1 or dino_batch >= batch_count:
+            return encoder(ViTEncoderNonImageInput(data=data)).features
+        feature_chunks = []
+        for start in range(0, batch_count, dino_batch):
+            feature_chunks.append(
+                encoder(
+                    ViTEncoderNonImageInput(data=data[start : start + dino_batch])
+                ).features
+            )
+        return torch.cat(feature_chunks, dim=0)
+
+    def _install_block_shuttle(self, info_sharing, compute_device, hooks):
+        """
+        Keep one transformer block on the compute device at a time.
+        The original info_sharing forward still runs. Positional tables and
+        the final norm stay on the compute device. Hooks are appended as they
+        are registered so a failure still removes them.
+        """
+        blocks = getattr(info_sharing, "self_attention_blocks", None)
+        if blocks is None:
+            return
+        for block in blocks:
+            block.to("cpu")
+        for block in blocks:
+            def pre_hook(mod, inputs, dev=compute_device):
+                del inputs
+                mod.to(dev)
+
+            def post_hook(mod, inputs, output, dev=compute_device):
+                del inputs
+                mod.to("cpu")
+                return output
+
+            hooks.append(block.register_forward_pre_hook(pre_hook))
+            hooks.append(block.register_forward_hook(post_hook))
+
+    def _remove_hooks(self, hooks):
+        while hooks:
+            hooks.pop().remove()
+
+    def _restore_offload(self, parked, hooks, compute_device):
+        """Put every parked module back, including after an OOM."""
+        self._remove_hooks(hooks)
+        if not parked:
+            return
+        for module in parked:
+            module.to(compute_device)
+        if compute_device.type == "cuda":
+            empty_cache(compute_device)
+
     def _compute_pose_quats_and_trans_for_across_views_in_ref_view(
         self,
         views,
@@ -820,6 +911,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         batch_size_per_view,
         all_encoder_features_across_views,
         per_sample_ray_dirs_input_mask,
+        dino_batch=None,
     ):
         """
         Encode the ray directions for all the views and fuse it with the other encoder features in a single forward pass.
@@ -834,6 +926,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         Returns:
             torch.Tensor: A tensor containing the encoded features for all the views.
         """
+        # An all-false mask zeros the encoder output. Skip the forward in eval.
+        if not self.training and not per_sample_ray_dirs_input_mask.any():
+            return all_encoder_features_across_views
+
         # Get the height and width of the images
         _, _, height, width = views[0]["img"].shape
 
@@ -871,10 +967,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         ray_dirs = torch.cat(ray_dirs_list, dim=0)  # (B * V, H, W, 3)
         ray_dirs = ray_dirs.permute(0, 3, 1, 2).contiguous()  # (B * V, 3, H, W)
 
-        # Encode the ray directions
-        ray_dirs_features_across_views = self.ray_dirs_encoder(
-            ViTEncoderNonImageInput(data=ray_dirs)
-        ).features
+        # Encode the ray directions. Slice with dino_batch; the encoder does not mix the batch.
+        ray_dirs_features_across_views = self._run_dense_encoder(
+            self.ray_dirs_encoder, ray_dirs, dino_batch
+        )
 
         # Fuse the ray direction features with the other encoder features (zero out the features where the ray direction input mask is False)
         ray_dirs_features_across_views = (
@@ -894,6 +990,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         batch_size_per_view,
         all_encoder_features_across_views,
         per_sample_depth_input_mask,
+        dino_batch=None,
     ):
         """
         Encode the z depths for all the views and fuse it with the other encoder features in a single forward pass.
@@ -908,6 +1005,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         Returns:
             torch.Tensor: A tensor containing the encoded features for all the views.
         """
+        # An all-false mask zeros the encoder output. Skip the forward in eval.
+        if not self.training and not per_sample_depth_input_mask.any():
+            return all_encoder_features_across_views
+
         # Get the device and height and width of the images
         device = all_encoder_features_across_views.device
         _, _, height, width = views[0]["img"].shape
@@ -1031,10 +1132,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             depths
         )  # Scale logarithimically (norm is computed along last dim)
         depths = depths.permute(0, 3, 1, 2).contiguous()  # (B * V, 1, H, W)
-        # Encode the depths using the depth encoder
-        depth_features_across_views = self.depth_encoder(
-            ViTEncoderNonImageInput(data=depths)
-        ).features
+        # Encode the depths using the depth encoder, sliced the same way as DINOv2.
+        depth_features_across_views = self._run_dense_encoder(
+            self.depth_encoder, depths, dino_batch
+        )
         # Zero out the depth features where the depth input mask is False
         depth_features_across_views = (
             depth_features_across_views
@@ -1097,6 +1198,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         Returns:
             torch.Tensor: A tensor containing the encoded features for all the views.
         """
+        # An all-false mask zeros the encoder output. Skip the forward in eval.
+        if not self.training and not per_sample_cam_input_mask.any():
+            return all_encoder_features_across_views
+
         # Encode the pose quats
         pose_quats_features_across_views = self.cam_rot_encoder(
             EncoderGlobalRepInput(data=pose_quats_across_views)
@@ -1194,7 +1299,13 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         return all_encoder_features_across_views
 
     def _encode_and_fuse_optional_geometric_inputs(
-        self, views, all_encoder_features_across_views_list
+        self,
+        views,
+        all_encoder_features_across_views_list,
+        dino_batch=None,
+        cpu_offload=False,
+        parked=None,
+        compute_device=None,
     ):
         """
         Encode all the input optional geometric modalities and fuses it with the image encoder features in a single forward pass.
@@ -1283,7 +1394,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             batch_size_per_view,
             all_encoder_features_across_views,
             per_sample_ray_dirs_input_mask,
+            dino_batch=dino_batch,
         )
+        if cpu_offload:
+            self._park(self.ray_dirs_encoder, parked, compute_device)
 
         # Encode the depths and fuse with the image encoder features
         all_encoder_features_across_views = self._encode_and_fuse_depths(
@@ -1292,7 +1406,11 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             batch_size_per_view,
             all_encoder_features_across_views,
             per_sample_depth_input_mask,
+            dino_batch=dino_batch,
         )
+        if cpu_offload:
+            self._park(self.depth_encoder, parked, compute_device)
+            self._park(self.depth_scale_encoder, parked, compute_device)
 
         # Encode the cam quat and trans and fuse with the image encoder features
         all_encoder_features_across_views = self._encode_and_fuse_cam_quats_and_trans(
@@ -1304,6 +1422,11 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             pose_trans_across_views,
             per_sample_cam_input_mask,
         )
+        if cpu_offload:
+            self._park(self.cam_rot_encoder, parked, compute_device)
+            self._park(self.cam_trans_encoder, parked, compute_device)
+            self._park(self.cam_trans_scale_encoder, parked, compute_device)
+            empty_cache(compute_device)
 
         # Normalize the fused features (permute -> normalize -> permute)
         all_encoder_features_across_views = all_encoder_features_across_views.permute(
@@ -1326,6 +1449,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
     def _compute_adaptive_minibatch_size(
         self,
         memory_safety_factor: float = 0.95,
+        device=None,
     ) -> int:
         """
         Compute adaptive minibatch size based on available PyTorch memory.
@@ -1336,7 +1460,8 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         Returns:
             Computed minibatch size
         """
-        device = self.device
+        if device is None:
+            device = self.device
 
         if device.type == "cuda":
             # Get available GPU memory
@@ -1407,6 +1532,8 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         img_shape: Tuple[int, int],
         memory_efficient_inference: bool = False,
         minibatch_size: int = None,
+        compute_device=None,
+        cpu_offload: bool = False,
     ):
         """
         Run Prediction Heads & Post-Process Outputs
@@ -1419,9 +1546,12 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             minibatch_size: Optional fixed minibatch size for memory-efficient inference.
                 If provided, uses the specified minibatch size instead of computing it
                 adaptively based on available GPU memory. Defaults to None (adaptive).
+            compute_device: Device the features live on. Required while modules are
+                parked on CPU, because self.device then follows the parked encoder.
+            cpu_offload: Stream each minibatch result to CPU before the next one.
         """
-        # Get device
-        device = self.device
+        # Get device. Do not use self.device while the encoder is parked on CPU.
+        device = compute_device if compute_device is not None else self.device
 
         # Use mini-batch inference to run the dense prediction head (the memory bottleneck)
         # This saves memory and is slower than running the dense prediction head in one go
@@ -1441,7 +1571,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             if minibatch_size is not None:
                 minibatch = minibatch_size
             else:
-                minibatch = self._compute_adaptive_minibatch_size()
+                minibatch = self._compute_adaptive_minibatch_size(device=device)
             num_batches = (batch_size + minibatch - 1) // minibatch
 
             # Run prediction for each mini-batch
@@ -1467,7 +1597,14 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 dense_final_outputs_batch = self.downstream_dense_head(
                     dense_head_inputs_batch, img_shape
                 )
-                dense_final_outputs_list.append(dense_final_outputs_batch)
+                if cpu_offload:
+                    dense_final_outputs_list.append(
+                        self._move_result(dense_final_outputs_batch, torch.device("cpu"))
+                    )
+                    del dense_final_outputs_batch
+                    empty_cache(device)
+                else:
+                    dense_final_outputs_list.append(dense_final_outputs_batch)
 
                 # Pose prediction (mini-batched)
                 if self.pred_head_type == "dpt+pose":
@@ -1481,24 +1618,37 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                             output_shape_hw=img_shape,
                         )
                     )
-                    pose_final_outputs_list.append(pose_final_outputs_batch)
+                    if cpu_offload:
+                        pose_final_outputs_list.append(
+                            self._move_result(
+                                pose_final_outputs_batch, torch.device("cpu")
+                            )
+                        )
+                        del pose_final_outputs_batch
+                        empty_cache(device)
+                    else:
+                        pose_final_outputs_list.append(pose_final_outputs_batch)
 
             # Concatenate the dense prediction head outputs from all mini-batches
-            available_keys = dense_final_outputs_batch.__dict__.keys()
+            dense_reference = dense_final_outputs_list[-1]
+            available_keys = dense_reference.__dict__.keys()
             dense_pred_data_dict = {
                 key: torch.cat(
                     [getattr(output, key) for output in dense_final_outputs_list], dim=0
                 )
                 for key in available_keys
             }
-            dense_final_outputs = dense_final_outputs_batch.__class__(
-                **dense_pred_data_dict
-            )
+            dense_final_outputs = dense_reference.__class__(**dense_pred_data_dict)
+            if cpu_offload:
+                dense_final_outputs = self._move_result(dense_final_outputs, device)
+                del dense_final_outputs_list
+                empty_cache(device)
 
             # Concatenate the pose prediction head outputs from all mini-batches
             pose_final_outputs = None
             if self.pred_head_type == "dpt+pose":
-                available_keys = pose_final_outputs_batch.__dict__.keys()
+                pose_reference = pose_final_outputs_list[-1]
+                available_keys = pose_reference.__dict__.keys()
                 pose_pred_data_dict = {
                     key: torch.cat(
                         [getattr(output, key) for output in pose_final_outputs_list],
@@ -1506,9 +1656,11 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                     )
                     for key in available_keys
                 }
-                pose_final_outputs = pose_final_outputs_batch.__class__(
-                    **pose_pred_data_dict
-                )
+                pose_final_outputs = pose_reference.__class__(**pose_pred_data_dict)
+                if cpu_offload:
+                    pose_final_outputs = self._move_result(pose_final_outputs, device)
+                    del pose_final_outputs_list
+                    empty_cache(device)
 
             # Clear device cache for better memory efficiency
             empty_cache(device)
@@ -1556,6 +1708,44 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         memory_efficient_inference=False,
         minibatch_size=None,
         dino_batch=None,
+        cpu_offload=False,
+    ):
+        """
+        Forward pass. cpu_offload parks finished submodules on CPU between stages
+        and always restores them, including when a later stage runs out of memory.
+        """
+        compute_device = views[0]["img"].device
+        use_offload = (
+            bool(cpu_offload)
+            and (not self.training)
+            and compute_device.type == "cuda"
+        )
+        parked = []
+        hooks = []
+        try:
+            return self._forward_body(
+                views,
+                memory_efficient_inference=memory_efficient_inference,
+                minibatch_size=minibatch_size,
+                dino_batch=dino_batch,
+                cpu_offload=use_offload,
+                compute_device=compute_device,
+                parked=parked,
+                hooks=hooks,
+            )
+        finally:
+            self._restore_offload(parked, hooks, compute_device)
+
+    def _forward_body(
+        self,
+        views,
+        memory_efficient_inference=False,
+        minibatch_size=None,
+        dino_batch=None,
+        cpu_offload=False,
+        compute_device=None,
+        parked=None,
+        hooks=None,
     ):
         """
         Forward pass performing the following operations:
@@ -1582,11 +1772,20 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                                     "is_metric_scale" (tensor): Boolean tensor indicating whether the geometric inputs are in metric scale or not. Tensor of shape (B, 1).
             memory_efficient_inference (bool): Whether to use memory efficient inference or not. This runs the dense prediction head (the memory bottleneck) in a memory efficient manner. Default is False.
             minibatch_size (int): Optional fixed minibatch size for memory-efficient inference. If provided, uses the specified minibatch size instead of computing it adaptively based on available GPU memory. Defaults to None (adaptive).
-            dino_batch (int): Number of images per DINOv2 forward. None encodes every view in one forward. The multi-view transformer still sees all views.
+            dino_batch (int): Number of images per DINOv2 forward and per dense geometric encoder forward. None encodes every view in one forward. The multi-view transformer still sees all views.
+            cpu_offload (bool): Park finished submodules on CPU between stages. Inference only.
+            compute_device: Device of the input images. Used instead of self.device while modules are parked.
 
         Returns:
             List[dict]: A list containing the final outputs for all N views.
         """
+        if compute_device is None:
+            compute_device = views[0]["img"].device
+        if parked is None:
+            parked = []
+        if hooks is None:
+            hooks = []
+
         # Get input shape of the images, number of views, and batch size per view
         batch_size_per_view, _, height, width = views[0]["img"].shape
         img_shape = (int(height), int(width))
@@ -1596,13 +1795,25 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         all_encoder_features_across_views, all_encoder_registers_across_views = (
             self._encode_n_views(views, dino_batch=dino_batch)
         )
+        if cpu_offload:
+            # Encoder weights are finished. Heads and the transformer are not needed yet.
+            self._park(self.encoder, parked, compute_device)
+            for module in self._prediction_modules():
+                self._park(module, parked, compute_device)
+            self._park(self.info_sharing, parked, compute_device)
+            empty_cache(compute_device)
 
         # Encode the optional geometric inputs and fuse with the encoded features from the N input views
         # Use high precision to prevent NaN values after layer norm in dense representation encoder (due to high variance in last dim of features)
-        with torch.autocast(get_autocast_device_type(self.device), enabled=False):
+        with torch.autocast(get_autocast_device_type(compute_device), enabled=False):
             all_encoder_features_across_views = (
                 self._encode_and_fuse_optional_geometric_inputs(
-                    views, all_encoder_features_across_views
+                    views,
+                    all_encoder_features_across_views,
+                    dino_batch=dino_batch,
+                    cpu_offload=cpu_offload,
+                    parked=parked,
+                    compute_device=compute_device,
                 )
             )
 
@@ -1622,6 +1833,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         )
         final_info_sharing_multi_view_feat = None
         intermediate_info_sharing_multi_view_feat = None
+        if cpu_offload:
+            # Prologue parameters stay on the compute device. Blocks shuttle one at a time.
+            self.info_sharing.to(compute_device)
+            self._install_block_shuttle(self.info_sharing, compute_device, hooks)
         if self.info_sharing_return_type == "no_intermediate_features":
             final_info_sharing_multi_view_feat = self.info_sharing(info_sharing_input)
         elif self.info_sharing_return_type == "intermediate_features":
@@ -1629,6 +1844,10 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 final_info_sharing_multi_view_feat,
                 intermediate_info_sharing_multi_view_feat,
             ) = self.info_sharing(info_sharing_input)
+        if cpu_offload:
+            self._remove_hooks(hooks)
+            self._park(self.info_sharing, parked, compute_device)
+            empty_cache(compute_device)
 
         if self.pred_head_type == "linear":
             # Stack the features for all views
@@ -1685,15 +1904,24 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 f"Invalid pred_head_type: {self.pred_head_type}. Valid options: ['linear', 'dpt', 'dpt+pose']"
             )
 
-        with torch.autocast(get_autocast_device_type(self.device), enabled=False):
+        scale_head_inputs = final_info_sharing_multi_view_feat.additional_token_features
+        if cpu_offload:
+            # The stacked maps are the copies the dense head reads. Drop the per-view lists.
+            del all_encoder_features_across_views
+            del all_encoder_registers_across_views
+            if intermediate_info_sharing_multi_view_feat is not None:
+                del intermediate_info_sharing_multi_view_feat
+            del final_info_sharing_multi_view_feat
+            empty_cache(compute_device)
+            for module in self._prediction_modules():
+                module.to(compute_device)
+
+        with torch.autocast(get_autocast_device_type(compute_device), enabled=False):
             # Prepare inputs for the downstream heads
             if self.pred_head_type == "linear":
                 dense_head_inputs = dense_head_inputs
             elif self.pred_head_type in ["dpt", "dpt+pose"]:
                 dense_head_inputs = dense_head_inputs_list
-            scale_head_inputs = (
-                final_info_sharing_multi_view_feat.additional_token_features
-            )
 
             # Run the downstream heads
             dense_final_outputs, pose_final_outputs, scale_final_output = (
@@ -1703,6 +1931,8 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                     img_shape=img_shape,
                     memory_efficient_inference=memory_efficient_inference,
                     minibatch_size=minibatch_size,
+                    compute_device=compute_device,
+                    cpu_offload=cpu_offload,
                 )
             )
 
@@ -2073,6 +2303,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         multiview_conf_depth_abs_thresh: float = 0.02,
         multiview_conf_depth_rel_thresh: float = 0.02,
         dino_batch: int = None,
+        cpu_offload: bool = False,
     ) -> List[Dict[str, torch.Tensor]]:
         """
         User-friendly inference with strict input validation and automatic conversion.
@@ -2117,8 +2348,11 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 Defaults to 0.02.
             multiview_conf_depth_rel_thresh: Relative depth threshold for multi-view confidence inlier matching.
                 Defaults to 0.02.
-            dino_batch: Number of images per DINOv2 forward. None encodes every view in one forward.
-                The multi-view transformer still sees all views. Defaults to None.
+            dino_batch: Number of images per DINOv2 forward and per dense geometric encoder forward.
+                None encodes every view in one forward. The multi-view transformer still sees all views.
+                Defaults to None.
+            cpu_offload: Park finished submodules on CPU between stages during inference.
+                Restored before infer returns. Defaults to False.
 
         IMPORTANT CONSTRAINTS:
         - Cannot provide both 'intrinsics' and 'ray_directions' (they represent the same information)
@@ -2196,6 +2430,7 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 memory_efficient_inference=memory_efficient_inference,
                 minibatch_size=minibatch_size,
                 dino_batch=dino_batch,
+                cpu_offload=cpu_offload,
             )
 
         # Post-process the model outputs (including multi-view confidence if requested)

@@ -446,6 +446,7 @@ def run_calibration(
     max_depth: Optional[float] = 50.0,
     minibatch_size: int = 1,
     dino_batch: Optional[int] = None,
+    cpu_offload: bool = False,
     model_name: str = "facebook/map-anything",
     device: Optional[str] = None,
     ignore_calibration_inputs: bool = False,
@@ -580,13 +581,18 @@ def run_calibration(
         dino_note = "all views at once"
     else:
         dino_note = str(dino_batch)
-    print(f"Running MapAnything inference... (dino_batch={dino_note})")
+    offload_note = "on" if cpu_offload else "off"
+    print(
+        f"Running MapAnything inference... "
+        f"(dino_batch={dino_note}, cpu_offload={offload_note})"
+    )
     with torch.inference_mode():
         outputs = model.infer(
             processed_views,
             memory_efficient_inference=True,
             minibatch_size=minibatch_size,
             dino_batch=dino_batch,
+            cpu_offload=cpu_offload,
             use_amp=True,
             amp_dtype="bf16",
             apply_mask=True,
@@ -847,9 +853,18 @@ def main() -> None:
         type=int,
         default=None,
         help=(
-            "Number of images per DINOv2 forward. "
+            "Number of images per DINOv2 forward and per ray/depth encoder forward. "
             "Omit to encode every view at once. "
             "Does not chunk the multi-view transformer."
+        ),
+    )
+    parser.add_argument(
+        "--cpu_offload",
+        action="store_true",
+        default=False,
+        help=(
+            "Park finished submodules on CPU between stages. "
+            "Inference only. The feature maps stay on the GPU for the transformer."
         ),
     )
     parser.add_argument(
@@ -914,6 +929,7 @@ def main() -> None:
         max_depth=args.max_depth,
         minibatch_size=args.minibatch_size,
         dino_batch=args.dino_batch,
+        cpu_offload=args.cpu_offload,
         model_name=model_name,
         device=args.device,
         ignore_calibration_inputs=args.ignore_calibration_inputs,
