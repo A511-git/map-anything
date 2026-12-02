@@ -894,18 +894,18 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
 
     def _add_residual(self, stream, update):
         """
-        Residual add. Under autocast the update is fp32, so the sum of the full
-        183-view sequence is 1.44 GiB. The layer-norm output that fed the MLP is
-        usually still sitting in the caching allocator; release it when the
-        driver cannot place that sum.
+        Residual add. A fresh fp32 sum of the 183-view sequence is 1.44 GiB, and
+        the driver free memory is split into pieces smaller than that. Write the
+        sum into the operand that is already the wider dtype. Same values as
+        stream + update, without a third buffer.
         """
-        if stream.is_cuda:
-            result_bytes = stream.numel() * max(
-                stream.element_size(), update.element_size()
-            )
-            free_bytes, _ = torch.cuda.mem_get_info(stream.device)
-            if free_bytes < result_bytes + 32 * 1024 * 1024:
-                empty_cache(stream.device)
+        if stream.shape != update.shape or stream.data_ptr() == update.data_ptr():
+            return stream + update
+        out_dtype = torch.promote_types(stream.dtype, update.dtype)
+        if stream.dtype == out_dtype:
+            return stream.add_(update)
+        if update.dtype == out_dtype:
+            return update.add_(stream)
         return stream + update
 
     def _block_forward_releasing_residual(self, block, x, xpos=None):
