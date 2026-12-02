@@ -865,8 +865,9 @@ def main() -> None:
         help=(
             "Park finished submodules on CPU between stages. "
             "Inference only. Attention still sees every view. "
-            "The transformer MLP runs in token chunks, and the attention QKV buffer "
-            "is freed before its output projection."
+            "The transformer MLP runs in token chunks, the attention QKV buffer "
+            "is freed before its output projection, and saved transformer layers "
+            "wait on CPU until the dense head."
         ),
     )
     parser.add_argument(

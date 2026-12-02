@@ -892,6 +892,56 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
         del attended
         return attn.proj_drop(projected)
 
+    def _add_residual(self, stream, update):
+        """
+        Residual add. Under autocast the update is fp32, so the sum of the full
+        183-view sequence is 1.44 GiB. The layer-norm output that fed the MLP is
+        usually still sitting in the caching allocator; release it when the
+        driver cannot place that sum.
+        """
+        if stream.is_cuda:
+            result_bytes = stream.numel() * max(
+                stream.element_size(), update.element_size()
+            )
+            free_bytes, _ = torch.cuda.mem_get_info(stream.device)
+            if free_bytes < result_bytes + 32 * 1024 * 1024:
+                empty_cache(stream.device)
+        return stream + update
+
+    def _block_forward_releasing_residual(self, block, x, xpos=None):
+        """Same two residual branches as UniCeption. Intermediates are dropped before each add."""
+        normed = block.norm1(x)
+        attn_out = block.attn(normed, xpos)
+        del normed
+        attn_out = block.drop_path1(block.ls1(attn_out))
+        x = self._add_residual(x, attn_out)
+        del attn_out
+
+        normed = block.norm2(x)
+        mlp_out = block.mlp(normed)
+        del normed
+        mlp_out = block.drop_path2(block.ls2(mlp_out))
+        x = self._add_residual(x, mlp_out)
+        return x
+
+    def _move_info_sharing_output(self, output, device):
+        """Move features the dense head reads. The output object stays the same."""
+        if output is None:
+            return
+        if isinstance(output, (list, tuple)):
+            for item in output:
+                self._move_info_sharing_output(item, device)
+            return
+        features = getattr(output, "features", None)
+        if isinstance(features, list):
+            self._move_tensor_list_inplace(features, device)
+        token_features = getattr(output, "additional_token_features", None)
+        if torch.is_tensor(token_features) and token_features.device != device:
+            output.additional_token_features = token_features.to(device)
+        per_view = getattr(output, "additional_token_features_per_view", None)
+        if isinstance(per_view, list):
+            self._move_tensor_list_inplace(per_view, device)
+
     def _install_block_shuttle(
         self, info_sharing, compute_device, hooks, patches, views, feature_lists
     ):
@@ -932,6 +982,15 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
             hooks.append(block.register_forward_pre_hook(pre_hook))
             hooks.append(block.register_forward_hook(post_hook))
 
+            if hasattr(block, "norm1") and hasattr(block, "ls1") and hasattr(block, "attn"):
+                original_block = block.forward
+
+                def block_forward(x, xpos=None, _block=block):
+                    return self._block_forward_releasing_residual(_block, x, xpos)
+
+                block.forward = block_forward
+                patches.append((block, original_block))
+
             mlp = getattr(block, "mlp", None)
             out_features = self._pointwise_out_features(mlp)
             if mlp is not None and out_features is not None:
@@ -957,11 +1016,22 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
 
                 attn.forward = attention_forward
                 patches.append((attn, original_attn))
+        # Saved layer outputs and the final norm are only read again by the dense head.
+        final_norm = getattr(info_sharing, "norm", None)
+        if final_norm is not None:
+            def norm_to_cpu(module, inputs, output):
+                del module, inputs
+                if torch.is_tensor(output) and output.device.type == "cuda":
+                    return output.to("cpu")
+                return output
+
+            hooks.append(final_norm.register_forward_hook(norm_to_cpu))
         if patches:
             budget_mib = self._MLP_CHUNK_BUDGET_BYTES // (1024 * 1024)
             print(
                 f"Chunking transformer MLP intermediates to <= {budget_mib} MiB; "
-                "releasing attention QKV before the output projection"
+                "releasing attention QKV before the output projection; "
+                "parking saved transformer layers on CPU"
             )
 
     def _remove_hooks(self, hooks):
@@ -2091,6 +2161,12 @@ class MapAnything(nn.Module, PyTorchModelHubMixin):
                 self._move_tensor_list_inplace(
                     all_encoder_registers_across_views, compute_device
                 )
+            self._move_info_sharing_output(
+                final_info_sharing_multi_view_feat, compute_device
+            )
+            self._move_info_sharing_output(
+                intermediate_info_sharing_multi_view_feat, compute_device
+            )
 
         if self.pred_head_type == "linear":
             # Stack the features for all views
