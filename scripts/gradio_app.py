@@ -1593,4 +1593,14 @@ with gr.Blocks(theme=theme, css=GRADIO_CSS) as demo:
     # -------------------------------------------------------------------------
     gr.HTML(get_acknowledgements_html())
 
-    demo.queue(max_size=20).launch(show_error=True, share=False, ssr_mode=False)
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Launch the MapAnything Gradio demo.")
+    parser.add_argument(
+        "--share",
+        action="store_true",
+        help="Create a public Gradio link. Leave this off to serve only on localhost.",
+    )
+    args = parser.parse_args()
+    demo.queue(max_size=20).launch(show_error=True, share=args.share, ssr_mode=False)
