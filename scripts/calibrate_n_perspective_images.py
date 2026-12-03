@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-N-view MapAnything reconstruction.
+N-view Pi3X reconstruction.
 
 The input folder looks like this:
 
@@ -10,13 +10,15 @@ The input folder looks like this:
                               intrinsicsImage and cameraToWorld per frame
 
 By default every available signal is passed: the photo, K, the depth, and the
-pose, all in metric scale. The same ignore flags as model.infer turn each one
-off. Exported cameras stay in the model's view-0 frame.
+pose. Ignore flags turn each one off. Exported cameras stay in Pi3X's view-0
+frame. Pi3X applies its own metric scale to the points and the camera
+translations.
 
 Images are named {scene_id}_{img_id}.jpg. Images from every scene in the folder
 are passed together. At least two images.
 
-Writes pointcloud.ply, cameras.json, and depths/<stem>_depth.npy (s = Z).
+Writes pointcloud.ply, cameras.json, run.json, and depths/<stem>_depth.npy (s = Z).
+run.json records the flags and the inputs passed to Pi3X for that folder.
 
 Usage:
     python scripts/calibrate_n_perspective_images.py ^
@@ -420,14 +422,6 @@ def _missing_names(views: List[Dict[str, Any]], key: str) -> List[str]:
     return [view["image_path"].name for view in views if view[key] is None]
 
 
-def _metric_scale(pred: dict) -> float:
-    value = pred["metric_scaling_factor"]
-    if hasattr(value, "detach"):
-        value = value.detach().float().cpu().numpy()
-    scales = np.asarray(value, dtype=np.float64).reshape(-1)
-    return float(scales[0])
-
-
 def _depth_for_export(depth_z, max_depth: Optional[float]) -> np.ndarray:
     depth = depth_z.detach().float().cpu().numpy().astype(np.float32)
     invalid = ~np.isfinite(depth)
@@ -437,6 +431,99 @@ def _depth_for_export(depth_z, max_depth: Optional[float]) -> np.ndarray:
     return depth
 
 
+PI3X_HF_ID = "yyfz233/Pi3X"
+
+
+def _resize_for_pi3x(
+    rgb: np.ndarray,
+    target_wh: Tuple[int, int],
+    depth_z: Optional[np.ndarray],
+    intrinsics: Optional[np.ndarray],
+):
+    """Resize one photo onto the 518 grid. The image stays in [0, 1].
+
+    Pi3X applies ImageNet mean and std itself, so this must not.
+    Depth and K, when present, follow the same crop as the photo.
+    """
+    import torchvision.transforms.functional as tvf
+
+    from mapanything.utils.cropping import crop_resize_if_necessary
+
+    image = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
+    depth = None
+    if depth_z is not None:
+        depth = np.where(np.isfinite(depth_z), depth_z, 0.0).astype(np.float32)
+    k = None if intrinsics is None else np.asarray(intrinsics, dtype=np.float64)
+    results = crop_resize_if_necessary(
+        image=image,
+        resolution=target_wh,
+        depthmap=depth,
+        intrinsics=k,
+    )
+    img = tvf.to_tensor(results[0]).float()
+    index = 1
+    resized_depth = None
+    resized_k = None
+    if depth is not None:
+        resized_depth = np.asarray(results[index], dtype=np.float32)
+        resized_depth = np.where(
+            np.isfinite(resized_depth) & (resized_depth > 0),
+            resized_depth,
+            0.0,
+        ).astype(np.float32)
+        index += 1
+    if k is not None:
+        resized_k = np.asarray(results[index], dtype=np.float64)
+    return img, resized_depth, resized_k
+
+
+def _require_cuda(device: Optional[str]):
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("Pi3X inference requires CUDA.")
+    if device is None:
+        return torch.device("cuda")
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        raise RuntimeError(f"Pi3X inference requires CUDA, got device '{device}'.")
+    return resolved
+
+
+def _load_pi3x(ckpt: Optional[str], use_multimodal: bool, device):
+    import torch
+    from pi3.models.pi3x import Pi3X
+
+    if ckpt:
+        print(f"Loading Pi3X from {ckpt}")
+        model = Pi3X(use_multimodal=use_multimodal).eval()
+        if str(ckpt).endswith(".safetensors"):
+            from safetensors.torch import load_file
+
+            weight = load_file(str(ckpt))
+        else:
+            weight = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+        model.load_state_dict(weight, strict=False)
+    else:
+        print(f"Loading Pi3X ({PI3X_HF_ID})")
+        model = Pi3X.from_pretrained(PI3X_HF_ID).eval()
+        if not use_multimodal:
+            print("No K, depth, or poses. Disabling the Pi3X multimodal branch.")
+            model.disable_multimodal()
+    return model.to(device)
+
+
+def _point_mask(local_points, conf):
+    """Sigmoid confidence above 0.1, with Pi3's depth-and-normal edge rejection."""
+    import torch
+    from pi3.utils.geometry import depth_normal_edge
+
+    conf_map = conf[..., 0] if conf.shape[-1] == 1 else conf
+    keep = torch.sigmoid(conf_map) > 0.1
+    non_edge = ~depth_normal_edge(local_points, rtol=0.03, mask=keep)
+    return keep & non_edge
+
+
 def run_calibration(
     input_dir: Path,
     output_dir: Path,
@@ -444,21 +531,15 @@ def run_calibration(
     voxel_size: Optional[float] = 0.01,
     dense: bool = False,
     max_depth: Optional[float] = 50.0,
-    minibatch_size: int = 1,
-    model_name: str = "facebook/map-anything",
+    ckpt: Optional[str] = None,
     device: Optional[str] = None,
     ignore_calibration_inputs: bool = False,
     ignore_depth_inputs: bool = False,
     ignore_pose_inputs: bool = False,
-    ignore_depth_scale_inputs: bool = False,
-    ignore_pose_scale_inputs: bool = False,
     correct_pose: bool = False,
 ) -> None:
     import torch
-    from mapanything.models import MapAnything
-    from mapanything.utils.device import get_device
-    from mapanything.utils.geometry import depthmap_to_world_frame
-    from mapanything.utils.image import preprocess_inputs
+    from mapanything.utils.geometry import recover_pinhole_intrinsics_from_ray_directions
 
     try:
         from scripts.reconstruct_from_posed_images_v3 import export_point_cloud
@@ -500,14 +581,15 @@ def run_calibration(
                 + ". Pass --ignore_depth_inputs to run without depth."
             )
 
+    if ckpt is not None and not Path(ckpt).is_file():
+        raise FileNotFoundError(f"Pi3X checkpoint not found: {ckpt}")
+
     print(f"Input: {input_dir}")
     print(
         "Model inputs: "
         f"K={'off' if ignore_calibration_inputs else 'on'}, "
         f"depth={'off' if ignore_depth_inputs else 'on'}, "
-        f"poses={'off' if ignore_pose_inputs else ('corrected' if correct_pose else 'on')}, "
-        f"depth scale={'off' if ignore_depth_scale_inputs else 'on'}, "
-        f"pose scale={'off' if ignore_pose_scale_inputs else 'on'}"
+        f"poses={'off' if ignore_pose_inputs else ('corrected' if correct_pose else 'on')}"
     )
     print(f"Paired {len(views)} perspective images:")
     for view in views:
@@ -525,12 +607,12 @@ def run_calibration(
             f"frame={frame}  {k_note}  {pose_note}  {depth_note}"
         )
 
-    if device is None:
-        device = get_device()
-    print(f"Using device: {device}")
-    print(f"Loading MapAnything ({model_name})")
-    model = MapAnything.from_pretrained(model_name).to(device)
-    model.eval()
+    device_t = _require_cuda(device)
+    print(f"Using device: {device_t}")
+    use_multimodal = not (
+        ignore_calibration_inputs and ignore_depth_inputs and ignore_pose_inputs
+    )
+    model = _load_pi3x(ckpt, use_multimodal, device_t)
 
     loaded_images: List[np.ndarray] = []
     image_sizes: List[Tuple[int, int]] = []
@@ -547,67 +629,79 @@ def run_calibration(
     target_wh = shared_network_resolution(image_sizes)
     print(f"Preprocessing to {target_wh[0]}x{target_wh[1]} (W x H)")
 
-    raw_views = []
+    rgb_tensors = []
+    intrinsics_tensors = []
+    depth_tensors = []
+    pose_tensors = []
     for view, rgb in zip(views, loaded_images):
-        view_dict: Dict[str, Any] = {"img": torch.from_numpy(rgb)}
-        if not ignore_calibration_inputs:
-            view_dict["intrinsics"] = torch.from_numpy(
-                view["intrinsics"].astype(np.float32)
+        depth_z = None if ignore_depth_inputs else view["depth_z"]
+        intrinsics = None if ignore_calibration_inputs else view["intrinsics"]
+        img_t, depth_r, k_r = _resize_for_pi3x(rgb, target_wh, depth_z, intrinsics)
+        if tuple(img_t.shape[-2:]) != (target_wh[1], target_wh[0]):
+            raise RuntimeError(
+                f"Resized {view['image_path'].name} is "
+                f"{img_t.shape[-1]}x{img_t.shape[-2]}, expected "
+                f"{target_wh[0]}x{target_wh[1]}."
             )
-        if not ignore_depth_inputs:
-            view_dict["depth_z"] = torch.from_numpy(view["depth_z"])
-        if not ignore_pose_inputs:
-            view_dict["camera_poses"] = torch.from_numpy(view["c2w"].astype(np.float32))
-        if not ignore_depth_inputs or not ignore_pose_inputs:
-            view_dict["is_metric_scale"] = torch.tensor([True])
-        raw_views.append(view_dict)
-    processed_views = preprocess_inputs(raw_views, verbose=False)
-
-    if not ignore_calibration_inputs:
-        for view, processed in zip(views, processed_views):
+        if k_r is not None:
             expected = _input_k_at_network_resolution(
                 view["intrinsics"], view["original_wh"], target_wh
             )
-            got = processed["intrinsics"][0].detach().cpu().numpy()
-            if not np.allclose(expected, got, atol=1e-2):
+            if not np.allclose(expected, k_r, atol=1e-2):
                 raise RuntimeError(
                     f"Intrinsics resize for {view['image_path'].name} does not match "
-                    "preprocess_inputs. Refusing to scale fx, fy, cx, cy back to the photo."
+                    "the network crop. Refusing to scale fx, fy, cx, cy back to the photo."
                 )
+            intrinsics_tensors.append(torch.from_numpy(k_r.astype(np.float32)))
+        if depth_r is not None:
+            depth_tensors.append(torch.from_numpy(np.ascontiguousarray(depth_r)))
+        if not ignore_pose_inputs:
+            pose_tensors.append(torch.from_numpy(view["c2w"].astype(np.float32)))
+        rgb_tensors.append(img_t)
 
-    print("Running MapAnything inference...")
+    imgs = torch.stack(rgb_tensors, dim=0).unsqueeze(0).to(device_t)
+    conditions: Dict[str, torch.Tensor] = {}
+    active = torch.ones(1, len(views), dtype=torch.bool, device=device_t)
+    if intrinsics_tensors:
+        conditions["intrinsics"] = (
+            torch.stack(intrinsics_tensors, dim=0).unsqueeze(0).to(device_t)
+        )
+        conditions["mask_add_ray"] = active
+    if depth_tensors:
+        conditions["depths"] = torch.stack(depth_tensors, dim=0).unsqueeze(0).to(device_t)
+        conditions["mask_add_depth"] = active
+    if pose_tensors:
+        conditions["poses"] = torch.stack(pose_tensors, dim=0).unsqueeze(0).to(device_t)
+        conditions["mask_add_pose"] = active
+
+    major, _ = torch.cuda.get_device_capability(device_t)
+    amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
+    print("Running Pi3X inference...")
     with torch.inference_mode():
-        outputs = model.infer(
-            processed_views,
-            memory_efficient_inference=True,
-            minibatch_size=minibatch_size,
-            use_amp=True,
-            amp_dtype="bf16",
-            apply_mask=True,
-            mask_edges=True,
-            ignore_calibration_inputs=ignore_calibration_inputs,
-            ignore_depth_inputs=ignore_depth_inputs,
-            ignore_pose_inputs=ignore_pose_inputs,
-            ignore_depth_scale_inputs=ignore_depth_scale_inputs,
-            ignore_pose_scale_inputs=ignore_pose_scale_inputs,
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            results = model(imgs=imgs, **conditions)
+
+    points = results["points"][0].float()
+    local_points = results["local_points"][0].float()
+    rays = results["rays"][0].float()
+    pred_poses = (
+        results["camera_poses"][0].detach().float().cpu().numpy().astype(np.float64)
+    )
+    metric_scale = float(results["metric"].float().reshape(-1)[0].detach().cpu())
+    keep = _point_mask(results["local_points"].float(), results["conf"].float())[0]
+    if points.shape[0] != len(views) or pred_poses.shape[0] != len(views):
+        raise RuntimeError(
+            f"Pi3X returned {points.shape[0]} views for {len(views)} images."
         )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     depth_dir = output_dir / "depths"
     depth_dir.mkdir(parents=True, exist_ok=True)
 
-    pred_poses = np.stack(
-        [
-            pred["camera_poses"][0].detach().float().cpu().numpy()
-            for pred in outputs
-        ],
-        axis=0,
-    ).astype(np.float64)
-    metric_scales = [_metric_scale(pred) for pred in outputs]
     print(
         f"View 0 '{views[0]['image_path'].name}'. "
         f"Predicted translation {pred_poses[0][:3, 3].round(4).tolist()}. "
-        f"Metric scale {metric_scales[0]:.6f}"
+        f"Metric scale {metric_scale:.6f}"
     )
     for view, pose in zip(views, pred_poses):
         center = pose[:3, 3]
@@ -620,25 +714,17 @@ def run_calibration(
     all_colors: List[np.ndarray] = []
     camera_records: List[Dict[str, Any]] = []
 
-    for view, pred, c2w_np, metric_scale in zip(views, outputs, pred_poses, metric_scales):
-        depth_z = pred["depth_z"][0].squeeze(-1)
-        intrinsics_view = pred["intrinsics"][0]
-        mask = pred["mask"][0].squeeze(-1).bool()
-        img_no_norm = pred["img_no_norm"][0]
-
-        c2w = torch.from_numpy(c2w_np.astype(np.float32)).to(
-            device=depth_z.device, dtype=depth_z.dtype
-        )
-        pts3d, valid_depth = depthmap_to_world_frame(depth_z, intrinsics_view, c2w)
-        valid_mask = mask & valid_depth
+    for index, (view, c2w_np, rgb) in enumerate(zip(views, pred_poses, rgb_tensors)):
+        depth_z = local_points[index, ..., 2]
+        valid_mask = keep[index] & torch.isfinite(depth_z) & (depth_z > 0)
         if max_depth is not None and max_depth > 0:
             valid_mask = valid_mask & (depth_z <= max_depth)
+        valid_mask = valid_mask & torch.isfinite(points[index]).all(dim=-1)
 
         valid_np = valid_mask.detach().cpu().numpy()
-        pts_np = pts3d.detach().cpu().numpy()[valid_np]
-        rgb_np = (img_no_norm.detach().cpu().numpy()[valid_np] * 255.0).clip(0, 255).astype(
-            np.uint8
-        )
+        pts_np = points[index].detach().cpu().numpy()[valid_np]
+        rgb_hwc = np.transpose(rgb.numpy(), (1, 2, 0))
+        rgb_np = (rgb_hwc[valid_np] * 255.0).clip(0, 255).astype(np.uint8)
         if len(pts_np) > 0:
             all_points.append(pts_np)
             all_colors.append(rgb_np)
@@ -648,14 +734,20 @@ def run_calibration(
         depth_rel = f"depths/{depth_name}"
         np.save(depth_dir / depth_name, depth_np)
 
-        k_network = intrinsics_view.detach().float().cpu().numpy()
+        k_network = (
+            recover_pinhole_intrinsics_from_ray_directions(rays[index].float())
+            .detach()
+            .float()
+            .cpu()
+            .numpy()
+        )
         network_h, network_w = depth_np.shape
         if (network_w, network_h) != target_wh:
             raise RuntimeError(
                 f"Predicted depth for {view['image_path'].name} is "
                 f"{network_w}x{network_h}, expected network size {target_wh[0]}x{target_wh[1]}."
             )
-        if view["intrinsics"] is not None:
+        if not ignore_calibration_inputs:
             scale, rescale_offset, crop_left, crop_top = preprocess_k_geometry(
                 view["original_wh"], target_wh, view["intrinsics"]
             )
@@ -736,16 +828,12 @@ def run_calibration(
         used.append("depth")
     if not ignore_pose_inputs:
         used.append("poses")
-    if not ignore_depth_scale_inputs:
-        used.append("metric depth scale")
-    if not ignore_pose_scale_inputs:
-        used.append("metric pose scale")
     comment = (
         "Passed " + ", ".join(used) + ". "
-        "cameraToWorld is the model's predicted view-0 pose. "
+        "cameraToWorld is Pi3X's predicted view-0 pose. "
         "metricScale is already applied to the cameraToWorld translation; "
         "do not multiply the pose by metricScale again. "
-        "intrinsics are the model outputs. "
+        "intrinsics are recovered from the predicted rays. "
         "intrinsicsNetwork is the K used to unproject the depth map (s = Z). "
         "intrinsicsImage is that K mapped back onto the original photo."
     )
@@ -753,7 +841,7 @@ def run_calibration(
         "frame": "view0World",
         "cameraAxes": "opencvRDF",
         "axes": (
-            "world: MapAnything view-0 frame (first camera near the origin, meters); "
+            "world: Pi3X view-0 frame (first camera near the origin, meters); "
             "camera: OpenCV RDF (+X right, +Y down, +Z forward)"
         ),
         "units": "meters",
@@ -763,12 +851,12 @@ def run_calibration(
     }
     source = {
         "input": str(input_dir),
+        "model": "pi3x",
+        "checkpoint": ckpt or PI3X_HF_ID,
         "intrinsics": not ignore_calibration_inputs,
         "depth": not ignore_depth_inputs,
         "poses": not ignore_pose_inputs,
         "poseAxesCorrected": bool(correct_pose and not ignore_pose_inputs),
-        "depthScale": not ignore_depth_scale_inputs,
-        "poseScale": not ignore_pose_scale_inputs,
         "maxDepthMeters": max_depth,
     }
     cameras_payload = {
@@ -783,6 +871,58 @@ def run_calibration(
         handle.write("\n")
     print(f"Saved cameras -> {cameras_path}")
 
+    active_flags = []
+    if ignore_calibration_inputs:
+        active_flags.append("--ignore_calibration_inputs")
+    if ignore_depth_inputs:
+        active_flags.append("--ignore_depth_inputs")
+    if ignore_pose_inputs:
+        active_flags.append("--ignore_pose_inputs")
+    if correct_pose:
+        active_flags.append("--correct_pose")
+    if dense:
+        active_flags.append("--dense")
+    elif voxel_size != 0.01:
+        active_flags.append("--voxel_size")
+    if max_depth != 50.0:
+        active_flags.append("--max_depth")
+    if ckpt:
+        active_flags.append("--ckpt")
+    if device is not None:
+        active_flags.append("--device")
+    run_record = {
+        "input": str(input_dir),
+        "output": str(output_dir),
+        "model": "pi3x",
+        "checkpoint": ckpt or PI3X_HF_ID,
+        "deviceRequested": device,
+        "device": str(device_t),
+        "activeFlags": active_flags,
+        "flags": {
+            "ignore_calibration_inputs": ignore_calibration_inputs,
+            "ignore_depth_inputs": ignore_depth_inputs,
+            "ignore_pose_inputs": ignore_pose_inputs,
+            "correct_pose": correct_pose,
+            "dense": dense,
+            "voxel_size": voxel_size,
+            "max_depth": max_depth,
+            "ckpt": ckpt,
+            "device": device,
+        },
+        "passedToModel": {
+            "images": True,
+            "K": not ignore_calibration_inputs,
+            "depth": not ignore_depth_inputs,
+            "poses": not ignore_pose_inputs,
+            "poseAxesCorrected": bool(correct_pose and not ignore_pose_inputs),
+        },
+    }
+    run_path = output_dir / "run.json"
+    with run_path.open("w", encoding="utf-8") as handle:
+        json.dump(run_record, handle, indent=2)
+        handle.write("\n")
+    print(f"Saved run -> {run_path}")
+
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -790,9 +930,9 @@ def run_calibration(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Reconstruct any number of perspective images with MapAnything. "
+            "Reconstruct any number of perspective images with Pi3X. "
             "By default passes images, K, depth, and poses from the input folder. "
-            "Exports the model's view-0 cameras."
+            "Exports Pi3X's view-0 cameras."
         )
     )
     parser.add_argument(
@@ -831,10 +971,13 @@ def main() -> None:
         help="Maximum depth cutoff in meters (default: 50).",
     )
     parser.add_argument(
-        "--minibatch_size",
-        type=int,
-        default=1,
-        help="Minibatch size for memory-efficient head inference (default: 1).",
+        "--ckpt",
+        type=str,
+        default=None,
+        help=(
+            "Local Pi3X checkpoint (.safetensors or a state dict). "
+            f"Default: download {PI3X_HF_ID}."
+        ),
     )
     parser.add_argument(
         "--ignore_calibration_inputs",
@@ -864,45 +1007,24 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--ignore_depth_scale_inputs",
-        action="store_true",
-        default=False,
-        help="Do not tell the model that the depth is metric.",
-    )
-    parser.add_argument(
-        "--ignore_pose_scale_inputs",
-        action="store_true",
-        default=False,
-        help="Do not tell the model that the poses are metric.",
-    )
-    parser.add_argument(
-        "--apache",
-        action="store_true",
-        help="Use the Apache 2.0 checkpoint (facebook/map-anything-apache).",
-    )
-    parser.add_argument(
         "--device",
         type=str,
         default=None,
-        help="Inference device ('cuda', 'cpu', or auto-detect).",
+        help="CUDA device (default: cuda). Pi3X does not run on CPU.",
     )
     args = parser.parse_args()
-    model_name = "facebook/map-anything-apache" if args.apache else "facebook/map-anything"
     run_calibration(
         input_dir=Path(_join_path_args(args.input)),
         output_dir=Path(_join_path_args(args.output)),
         voxel_size=None if args.dense else args.voxel_size,
         dense=args.dense,
         max_depth=args.max_depth,
-        minibatch_size=args.minibatch_size,
-        model_name=model_name,
+        ckpt=args.ckpt,
         device=args.device,
         ignore_calibration_inputs=args.ignore_calibration_inputs,
         ignore_depth_inputs=args.ignore_depth_inputs,
         ignore_pose_inputs=args.ignore_pose_inputs,
         correct_pose=args.correct_pose,
-        ignore_depth_scale_inputs=args.ignore_depth_scale_inputs,
-        ignore_pose_scale_inputs=args.ignore_pose_scale_inputs,
     )
 
 
