@@ -10,6 +10,12 @@ readme = "readme.md"
 authors = [{ name = "Nikhil Keetha", email = "keethanikhil@gmail.com" }]
 requires-python = ">=3.11.0,<3.13"
 dependencies = [
+    # SM120 (Blackwell) needs a CUDA 13.0 build. 2.14.1 pulls cuDNN 9.24,
+    # which ships the conv engine sublibraries. 2.12 and 2.13 do not.
+    # nvidia-smi must report CUDA 13.0 or newer (driver 580+).
+    "torch==2.14.1",
+    "torchvision==0.29.2",
+    "nvidia-cudnn-cu13==9.24.0.43; sys_platform == 'linux'",
     "huggingface_hub",
     "hydra-core",
     "natsort",
