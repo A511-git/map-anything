@@ -16,7 +16,8 @@ off. Exported cameras stay in the model's view-0 frame.
 Images are named {scene_id}_{img_id}.jpg. Images from every scene in the folder
 are passed together. At least two images.
 
-Writes pointcloud.ply, cameras.json, and depths/<stem>_depth.npy (s = Z).
+Writes pointcloud.ply, cameras.json, run.json, and depths/<stem>_depth.npy (s = Z).
+run.json records the flags and the inputs passed to MapAnything for that folder.
 
 Usage:
     python scripts/calibrate_n_perspective_images.py ^
@@ -525,6 +526,7 @@ def run_calibration(
             f"frame={frame}  {k_note}  {pose_note}  {depth_note}"
         )
 
+    device_requested = device
     if device is None:
         device = get_device()
     print(f"Using device: {device}")
@@ -782,6 +784,69 @@ def run_calibration(
         json.dump(cameras_payload, handle, indent=2)
         handle.write("\n")
     print(f"Saved cameras -> {cameras_path}")
+
+    active_flags = []
+    if ignore_calibration_inputs:
+        active_flags.append("--ignore_calibration_inputs")
+    if ignore_depth_inputs:
+        active_flags.append("--ignore_depth_inputs")
+    if ignore_pose_inputs:
+        active_flags.append("--ignore_pose_inputs")
+    if ignore_depth_scale_inputs:
+        active_flags.append("--ignore_depth_scale_inputs")
+    if ignore_pose_scale_inputs:
+        active_flags.append("--ignore_pose_scale_inputs")
+    if correct_pose:
+        active_flags.append("--correct_pose")
+    if dense:
+        active_flags.append("--dense")
+    elif voxel_size != 0.01:
+        active_flags.append("--voxel_size")
+    if max_depth != 50.0:
+        active_flags.append("--max_depth")
+    if minibatch_size != 1:
+        active_flags.append("--minibatch_size")
+    if model_name != "facebook/map-anything":
+        active_flags.append("--apache")
+    if device_requested is not None:
+        active_flags.append("--device")
+    run_record = {
+        "input": str(input_dir),
+        "output": str(output_dir),
+        "model": "mapanything",
+        "checkpoint": model_name,
+        "deviceRequested": device_requested,
+        "device": str(device),
+        "activeFlags": active_flags,
+        "flags": {
+            "ignore_calibration_inputs": ignore_calibration_inputs,
+            "ignore_depth_inputs": ignore_depth_inputs,
+            "ignore_pose_inputs": ignore_pose_inputs,
+            "ignore_depth_scale_inputs": ignore_depth_scale_inputs,
+            "ignore_pose_scale_inputs": ignore_pose_scale_inputs,
+            "correct_pose": correct_pose,
+            "dense": dense,
+            "voxel_size": voxel_size,
+            "max_depth": max_depth,
+            "minibatch_size": minibatch_size,
+            "apache": model_name != "facebook/map-anything",
+            "device": device_requested,
+        },
+        "passedToModel": {
+            "images": True,
+            "K": not ignore_calibration_inputs,
+            "depth": not ignore_depth_inputs,
+            "poses": not ignore_pose_inputs,
+            "depthScale": not ignore_depth_scale_inputs,
+            "poseScale": not ignore_pose_scale_inputs,
+            "poseAxesCorrected": bool(correct_pose and not ignore_pose_inputs),
+        },
+    }
+    run_path = output_dir / "run.json"
+    with run_path.open("w", encoding="utf-8") as handle:
+        json.dump(run_record, handle, indent=2)
+        handle.write("\n")
+    print(f"Saved run -> {run_path}")
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
