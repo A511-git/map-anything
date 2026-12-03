@@ -448,26 +448,63 @@ def _voxel_keep_mask(points, valid, voxel_size: Optional[float]):
     return torch.from_numpy(kept_flat.reshape(valid_np.shape)).to(device=valid.device)
 
 
+def _longest_side_wh(original_wh: Tuple[int, int], longest: int) -> Tuple[int, int]:
+    """Width and height with the same aspect as the photo and this longest side."""
+    original_w, original_h = original_wh
+    longest = int(longest)
+    if original_w >= original_h:
+        out_w = longest
+        out_h = max(2, int(round(original_h * longest / original_w)))
+    else:
+        out_h = longest
+        out_w = max(2, int(round(original_w * longest / original_h)))
+    return out_w, out_h
+
+
+def _scale_intrinsics(k: np.ndarray, src_wh: Tuple[int, int], dst_wh: Tuple[int, int]) -> np.ndarray:
+    """Scale a K from one image size to another of the same framing."""
+    scaled = np.array(k, dtype=np.float64, copy=True)
+    scaled[0, :] *= dst_wh[0] / float(src_wh[0])
+    scaled[1, :] *= dst_wh[1] / float(src_wh[1])
+    return scaled
+
+
+def _colors_at_output(rgb: np.ndarray, valid_np: np.ndarray, original_wh, output_wh) -> np.ndarray:
+    """Photo colors for valid pixels of a resized full-frame grid."""
+    rows, cols = np.nonzero(valid_np)
+    original_w, original_h = original_wh
+    output_w, output_h = output_wh
+    src_x = np.clip(
+        np.rint((cols + 0.5) * original_w / output_w - 0.5), 0, original_w - 1
+    ).astype(np.int32)
+    src_y = np.clip(
+        np.rint((rows + 0.5) * original_h / output_h - 0.5), 0, original_h - 1
+    ).astype(np.int32)
+    return rgb[src_y, src_x]
+
+
 def _bicubic_from_voxel_points(
     depth_z,
     kept,
     original_wh: Tuple[int, int],
+    output_wh: Tuple[int, int],
     scale: float,
     rescale_offset: np.ndarray,
     crop_left: int,
     crop_top: int,
 ):
-    """Bin the voxel survivors, then bicubic-upsample that grid onto the photo."""
+    """Bin the voxel survivors, then bicubic-upsample that grid to output_wh."""
     import cv2
     import torch
     import torch.nn.functional as F
 
     original_w, original_h = original_wh
+    output_w, output_h = output_wh
     net_h, net_w = depth_z.shape[-2:]
     device = depth_z.device
     ys, xs = torch.nonzero(kept, as_tuple=True)
     if ys.numel() == 0:
-        empty = torch.zeros((original_h, original_w), device=device, dtype=torch.float32)
+        empty = torch.zeros((output_h, output_w), device=device, dtype=torch.float32)
         return empty, torch.zeros_like(empty, dtype=torch.bool)
 
     depth_kept = depth_z[ys, xs].detach().float().cpu().numpy()
@@ -506,17 +543,19 @@ def _bicubic_from_voxel_points(
 
     up_depth = F.interpolate(
         torch.from_numpy(np.ascontiguousarray(coarse))[None, None],
-        size=(original_h, original_w),
+        size=(output_h, output_w),
         mode="bicubic" if count >= 4 else "nearest",
         align_corners=False,
     )[0, 0].to(device=device)
     grid_y, grid_x = torch.meshgrid(
-        torch.arange(original_h, device=device, dtype=torch.float32),
-        torch.arange(original_w, device=device, dtype=torch.float32),
+        torch.arange(output_h, device=device, dtype=torch.float32),
+        torch.arange(output_w, device=device, dtype=torch.float32),
         indexing="ij",
     )
-    u_net = (grid_x + 0.5) * scale - 0.5 - float(rescale_offset[0]) - crop_left
-    v_net = (grid_y + 0.5) * scale - 0.5 - float(rescale_offset[1]) - crop_top
+    u_orig = (grid_x + 0.5) * (original_w / float(output_w)) - 0.5
+    v_orig = (grid_y + 0.5) * (original_h / float(output_h)) - 0.5
+    u_net = (u_orig + 0.5) * scale - 0.5 - float(rescale_offset[0]) - crop_left
+    v_net = (v_orig + 0.5) * scale - 0.5 - float(rescale_offset[1]) - crop_top
     inside = (u_net >= 0) & (u_net <= net_w - 1) & (v_net >= 0) & (v_net <= net_h - 1)
     up_mask = inside & torch.isfinite(up_depth) & (up_depth > 0)
     up_depth = torch.where(up_mask, up_depth, torch.zeros_like(up_depth))
@@ -548,7 +587,7 @@ def run_calibration(
     ignore_depth_scale_inputs: bool = False,
     ignore_pose_scale_inputs: bool = False,
     correct_pose: bool = False,
-    upscale: str = "none",
+    upscale: Optional[int] = None,
 ) -> None:
     import torch
     from mapanything.models import MapAnything
@@ -566,6 +605,8 @@ def run_calibration(
         for view in views:
             if view["c2w"] is not None:
                 view["c2w"] = _correct_pose_axes(view["c2w"])
+    if upscale is not None and upscale < 2:
+        raise ValueError("--upscale is the longest side in pixels and must be at least 2.")
     if not ignore_depth_inputs and ignore_calibration_inputs:
         raise ValueError(
             "Depth input requires intrinsics. "
@@ -750,22 +791,28 @@ def run_calibration(
         valid_mask = mask & valid_depth
         if max_depth is not None and max_depth > 0:
             valid_mask = valid_mask & (depth_z <= max_depth)
-        if upscale == "bicubic":
+        output_wh = None
+        k_cloud = k_original
+        if upscale is not None:
+            output_wh = _longest_side_wh(view["original_wh"], upscale)
             kept = _voxel_keep_mask(pts_net, valid_mask, voxel_size)
             print(
                 f"  {view['image_path'].name}: voxel kept "
-                f"{int(kept.sum().item()):,} of {int(valid_mask.sum().item()):,} points"
+                f"{int(kept.sum().item()):,} of {int(valid_mask.sum().item()):,} points, "
+                f"upscale {output_wh[0]}x{output_wh[1]}"
             )
             depth_for_cloud, mask_for_cloud = _bicubic_from_voxel_points(
                 depth_z,
                 kept,
                 view["original_wh"],
+                output_wh,
                 scale,
                 rescale_offset,
                 crop_left,
                 crop_top,
             )
-            k_for_cloud = torch.from_numpy(k_original.astype(np.float32)).to(
+            k_cloud = _scale_intrinsics(k_original, view["original_wh"], output_wh)
+            k_for_cloud = torch.from_numpy(k_cloud.astype(np.float32)).to(
                 device=depth_z.device, dtype=depth_z.dtype
             )
             pts3d, valid_depth = depthmap_to_world_frame(
@@ -780,8 +827,10 @@ def run_calibration(
 
         valid_np = valid_mask.detach().cpu().numpy()
         pts_np = pts_for_export.detach().cpu().numpy()[valid_np]
-        if upscale == "bicubic":
-            rgb_np = rgb_original[valid_np]
+        if upscale is not None:
+            rgb_np = _colors_at_output(
+                rgb_original, valid_np, view["original_wh"], output_wh
+            )
         else:
             rgb_np = (img_no_norm.detach().cpu().numpy()[valid_np] * 255.0).clip(
                 0, 255
@@ -829,7 +878,18 @@ def run_calibration(
                 "cameraToWorld": _mat4_to_column_major_list(c2w_np),
                 "worldToCamera": _mat4_to_column_major_list(w2c),
                 "depth": depth_rel,
-                "pointCloud": "voxelThenBicubic" if upscale == "bicubic" else "network",
+                "pointCloud": (
+                    f"voxelThenBicubic{upscale}" if upscale is not None else "network"
+                ),
+                "pointCloudImage": (
+                    {
+                        "width": int(output_wh[0]),
+                        "height": int(output_wh[1]),
+                        "K": np.asarray(k_cloud, dtype=np.float64).tolist(),
+                    }
+                    if output_wh is not None
+                    else {"width": int(network_w), "height": int(network_h)}
+                ),
             }
         )
         print(
@@ -854,8 +914,8 @@ def run_calibration(
         output_path=str(ply_path),
         points=points,
         colors=colors,
-        voxel_size=None if upscale == "bicubic" else voxel_size,
-        dense=dense or upscale == "bicubic",
+        voxel_size=None if upscale is not None else voxel_size,
+        dense=dense or upscale is not None,
         verbose=True,
     )
 
@@ -870,10 +930,11 @@ def run_calibration(
         used.append("metric depth scale")
     if not ignore_pose_scale_inputs:
         used.append("metric pose scale")
-    if upscale == "bicubic":
+    if upscale is not None:
         cloud_note = (
             "The point cloud keeps one sample per voxel, bicubic-upsamples those "
-            "samples onto the original photo, and unprojects them with intrinsicsImage. "
+            f"samples to a {upscale}px longest side, and unprojects them with a K "
+            "scaled from intrinsicsImage to that grid. "
         )
     else:
         cloud_note = "The point cloud is unprojected at network resolution. "
@@ -947,7 +1008,7 @@ def run_calibration(
         active_flags.append("--apache")
     if device_requested is not None:
         active_flags.append("--device")
-    if upscale != "none":
+    if upscale is not None:
         active_flags.append("--upscale")
     run_record = {
         "input": str(input_dir),
@@ -1031,12 +1092,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--upscale",
-        choices=["none", "bicubic"],
-        default="none",
+        type=int,
+        default=None,
+        metavar="PIXELS",
         help=(
-            "Voxel-downsample the dense cloud first, then bicubic-upsample the "
-            "remaining points onto the original photo. --voxel_size sets the voxel. "
-            "The saved cloud is the upscaled result, not the voxel cloud."
+            "Longest side, in pixels, of the saved cloud. Voxel-downsample first, "
+            "then bicubic-upsample the remaining points to this size "
+            "(example: --upscale 512). Omit to keep the network resolution."
         ),
     )
     parser.add_argument(
@@ -1106,7 +1168,7 @@ def main() -> None:
     run_calibration(
         input_dir=Path(_join_path_args(args.input)),
         output_dir=Path(_join_path_args(args.output)),
-        voxel_size=None if args.dense and args.upscale == "none" else args.voxel_size,
+        voxel_size=None if args.dense and args.upscale is None else args.voxel_size,
         dense=args.dense,
         max_depth=args.max_depth,
         minibatch_size=args.minibatch_size,
