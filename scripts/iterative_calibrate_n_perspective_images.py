@@ -35,6 +35,7 @@ RUNS = [
     (1, 1, 0, 0, 0),
     (1, 1, 1, 0, 0),
     (1, 0, 0, 1, 1),
+    (1, 1, 0, 1, 0),
     (1, 1, 0, 1, 1),
     (1, 1, 1, 1, 1),
 ]
@@ -97,7 +98,7 @@ def _build_command(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Run calibrate_n_perspective_images.py over seven fixed input "
+            "Run calibrate_n_perspective_images.py over eight fixed input "
             "combinations. Each combination writes to its own folder."
         )
     )
