@@ -54,6 +54,7 @@ import numpy as np
 from PIL import Image
 
 from calibrate_n_perspective_images import run_calibration
+from extract_cubemap_faces import front_rotation
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 POSE_JSON_SUFFIX = "_poses_world_opencv_rdf.json"
@@ -171,6 +172,13 @@ def assert_reference_geometry() -> None:
         raise AssertionError("yaw 180 is not the cubemap back face")
     if not np.allclose(yaw_rotation(270.0), LEFT_270, atol=1e-8):
         raise AssertionError("yaw 270 is not the cubemap left face")
+
+    if not np.allclose(front_rotation(0.0), FRONT_ROTATION, atol=1e-8):
+        raise AssertionError("heading 0 is not the panorama-center rotation")
+    facing_heading = front_rotation(90.0)
+    assert_rotation(facing_heading, "heading 90")
+    if not np.allclose(facing_heading[:, 2], np.array([1.0, 0.0, 0.0]), atol=1e-8):
+        raise AssertionError("heading 90 does not look along world +X")
 
     facing_right = FRONT_ROTATION @ yaw_rotation(90.0)
     assert_rotation(facing_right, "yaw 90 camera-to-world")
@@ -353,7 +361,14 @@ def write_faces(
     face_size: int,
     fov_deg: float,
     num_faces: int,
+    position: Optional[np.ndarray] = None,
+    heading_deg: float = 0.0,
 ) -> None:
+    """Cut one panorama. position and heading_deg place it in the shared world.
+
+    Heading 0 and a zero position keep the panorama at the origin, looking
+    along world -Z. The face image and its depth stay in the local face frame.
+    """
     with Image.open(image_path) as image:
         equirect = np.asarray(image.convert("RGB"))
     if equirect.ndim != 3 or equirect.shape[2] != 3:
@@ -365,12 +380,22 @@ def write_faces(
     depth_height, depth_width = depth.shape
     require_equirect(depth_width, depth_height, depth_path.name)
 
+    if position is None:
+        position = np.zeros(3, dtype=np.float64)
+    else:
+        position = np.asarray(position, dtype=np.float64).reshape(3)
+    station_rotation = front_rotation(heading_deg)
+
     intrinsics = intrinsics_opencv(face_size, fov_deg)
     frames: List[Dict[str, Any]] = []
     stem = image_path.stem
+    print(
+        f"  position [{position[0]:.3f}, {position[1]:.3f}, {position[2]:.3f}]  "
+        f"heading {heading_deg:.2f}"
+    )
     for index, (yaw_deg, pitch_deg, name) in enumerate(face_directions(num_faces)):
         camera_rays, front_rays, local = face_rays(face_size, fov_deg, yaw_deg, pitch_deg)
-        rotation = FRONT_ROTATION @ local
+        rotation = station_rotation @ local
         assert_rotation(rotation, f"{stem} face {index}")
         longitude, latitude_up = lon_lat(front_rays)
 
@@ -396,7 +421,7 @@ def write_faces(
                 "index": index,
                 "image": f"{index}.jpg",
                 "intrinsicsImage": intrinsics,
-                "cameraToWorld": column_major(rotation, np.zeros(3, dtype=np.float64)),
+                "cameraToWorld": column_major(rotation, position),
             }
         )
         print(f"  {face_image.name}  {name}  yaw={yaw_deg:.1f}  pitch={pitch_deg:.1f}")
