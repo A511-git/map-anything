@@ -11,9 +11,10 @@ The input folder holds matching pairs. The photo and the depth share a stem:
 The depth is metric radial distance on the same equirectangular layout. Row 0
 is the top. The photo and the depth are both 2:1, and they may differ in size.
 
-Faces are square views around the horizon. Face k looks k * 360/num_faces
-degrees to the right. Geometry follows scripts/extract_cubemap_faces.py:
-pixel-center rays, the same yaw as its front/right/back/left matrices, and a
+Faces are square views. The first num_faces look around the horizon, face k
+at yaw k * 360/num_faces. Two more follow: the ceiling (pitch -90) and the
+floor (pitch +90). Geometry follows scripts/extract_cubemap_faces.py:
+pixel-center rays, the same yaw and pitch as its cubemap matrices, and a
 Y-up camera-to-world pose with the panorama at the origin.
 
 Each face is written for the calibration script:
@@ -81,6 +82,15 @@ LEFT_270 = np.array(
     [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
     dtype=np.float64,
 )
+# extract_cubemap_faces.LOCAL_ROTATIONS for up and down.
+UP_PITCH = np.array(
+    [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+    dtype=np.float64,
+)
+DOWN_PITCH = np.array(
+    [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+    dtype=np.float64,
+)
 
 
 def natural_sort_key(value: str) -> list:
@@ -113,6 +123,37 @@ def yaw_rotation(yaw_deg: float) -> np.ndarray:
     )
 
 
+def pitch_rotation(pitch_deg: float) -> np.ndarray:
+    """Right-handed pitch about +X (right). Negative pitch looks at the ceiling."""
+    pitch = np.deg2rad(pitch_deg)
+    cos_pitch = float(np.cos(pitch))
+    sin_pitch = float(np.sin(pitch))
+    return np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, cos_pitch, sin_pitch],
+            [0.0, -sin_pitch, cos_pitch],
+        ],
+        dtype=np.float64,
+    )
+
+
+def face_rotation(yaw_deg: float, pitch_deg: float) -> np.ndarray:
+    """Face camera axes in the front frame. Columns are right, down, forward."""
+    return yaw_rotation(yaw_deg) @ pitch_rotation(pitch_deg)
+
+
+def face_directions(num_faces: int) -> List[Tuple[float, float, str]]:
+    """Horizon views, then the ceiling, then the floor."""
+    faces = [
+        (index * 360.0 / num_faces, 0.0, "horizon")
+        for index in range(num_faces)
+    ]
+    faces.append((0.0, -90.0, "ceiling"))
+    faces.append((0.0, 90.0, "floor"))
+    return faces
+
+
 def assert_rotation(rotation: np.ndarray, label: str) -> None:
     if abs(float(np.linalg.det(rotation)) - 1.0) > 1e-6:
         raise AssertionError(f"{label}: det(R) = {np.linalg.det(rotation)} not +1")
@@ -135,6 +176,19 @@ def assert_reference_geometry() -> None:
     assert_rotation(facing_right, "yaw 90 camera-to-world")
     if not np.allclose(facing_right[:, 2], np.array([1.0, 0.0, 0.0]), atol=1e-8):
         raise AssertionError("yaw 90 does not look along world +X")
+
+    if not np.allclose(face_rotation(0.0, -90.0), UP_PITCH, atol=1e-8):
+        raise AssertionError("pitch -90 is not the cubemap up face")
+    if not np.allclose(face_rotation(0.0, 90.0), DOWN_PITCH, atol=1e-8):
+        raise AssertionError("pitch +90 is not the cubemap down face")
+    facing_up = FRONT_ROTATION @ face_rotation(0.0, -90.0)
+    facing_down = FRONT_ROTATION @ face_rotation(0.0, 90.0)
+    assert_rotation(facing_up, "ceiling camera-to-world")
+    assert_rotation(facing_down, "floor camera-to-world")
+    if not np.allclose(facing_up[:, 2], np.array([0.0, 1.0, 0.0]), atol=1e-8):
+        raise AssertionError("the ceiling face does not look along world +Y")
+    if not np.allclose(facing_down[:, 2], np.array([0.0, -1.0, 0.0]), atol=1e-8):
+        raise AssertionError("the floor face does not look along world -Y")
 
     ray = np.array([0.0, 0.0, 1.0])
     lon = float(np.arctan2(ray[0], ray[2]))
@@ -177,7 +231,7 @@ def column_major(rotation: np.ndarray, translation: np.ndarray) -> List[float]:
 
 
 def face_rays(
-    face_size: int, fov_deg: float, yaw_deg: float
+    face_size: int, fov_deg: float, yaw_deg: float, pitch_deg: float
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Camera rays (x, y, 1), their direction in the front frame, and R_local.
 
@@ -189,7 +243,7 @@ def face_rays(
     rows = ((np.arange(face_size, dtype=np.float64) + 0.5 - half) / half) * tan_half
     grid_x, grid_y = np.meshgrid(columns, rows)
     camera_rays = np.stack([grid_x, grid_y, np.ones_like(grid_x)], axis=-1)
-    local = yaw_rotation(yaw_deg)
+    local = face_rotation(yaw_deg, pitch_deg)
     front_rays = camera_rays @ local.T
     return camera_rays, front_rays, local
 
@@ -314,9 +368,8 @@ def write_faces(
     intrinsics = intrinsics_opencv(face_size, fov_deg)
     frames: List[Dict[str, Any]] = []
     stem = image_path.stem
-    for index in range(num_faces):
-        yaw_deg = index * 360.0 / num_faces
-        camera_rays, front_rays, local = face_rays(face_size, fov_deg, yaw_deg)
+    for index, (yaw_deg, pitch_deg, name) in enumerate(face_directions(num_faces)):
+        camera_rays, front_rays, local = face_rays(face_size, fov_deg, yaw_deg, pitch_deg)
         rotation = FRONT_ROTATION @ local
         assert_rotation(rotation, f"{stem} face {index}")
         longitude, latitude_up = lon_lat(front_rays)
@@ -346,7 +399,7 @@ def write_faces(
                 "cameraToWorld": column_major(rotation, np.zeros(3, dtype=np.float64)),
             }
         )
-        print(f"  {face_image.name}  yaw={yaw_deg:.1f}")
+        print(f"  {face_image.name}  {name}  yaw={yaw_deg:.1f}  pitch={pitch_deg:.1f}")
 
     pose_path = intermediate_dir / f"{stem}{POSE_JSON_SUFFIX}"
     payload = {"frames": frames}
@@ -362,7 +415,7 @@ def split_and_calibrate(
     *,
     face_size: int = 1024,
     fov_deg: float = 90.0,
-    num_faces: int = 12,
+    num_faces: int = 10,
     voxel_size: Optional[float] = 0.01,
     dense: bool = False,
     max_depth: Optional[float] = 50.0,
@@ -371,6 +424,11 @@ def split_and_calibrate(
     model_name: str = "facebook/map-anything",
     device: Optional[str] = None,
     upscale: Optional[int] = None,
+    ignore_calibration_inputs: bool = False,
+    ignore_depth_inputs: bool = False,
+    ignore_pose_inputs: bool = False,
+    ignore_depth_scale_inputs: bool = False,
+    ignore_pose_scale_inputs: bool = False,
 ) -> None:
     if face_size < 2:
         raise ValueError("--face_size must be at least 2.")
@@ -386,8 +444,8 @@ def split_and_calibrate(
     intermediate_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"Splitting {len(pairs)} panorama(s) into {num_faces} faces "
-        f"at {face_size}px, {fov_deg:.1f} deg FOV."
+        f"Splitting {len(pairs)} panorama(s) into {num_faces} horizon faces "
+        f"plus ceiling and floor, at {face_size}px, {fov_deg:.1f} deg FOV."
     )
     print(f"Intermediate: {intermediate_dir}")
     for image_path, depth_path in pairs:
@@ -411,11 +469,11 @@ def split_and_calibrate(
         dino_batch=dino_batch,
         model_name=model_name,
         device=device,
-        ignore_calibration_inputs=False,
-        ignore_depth_inputs=False,
-        ignore_pose_inputs=False,
-        ignore_depth_scale_inputs=False,
-        ignore_pose_scale_inputs=False,
+        ignore_calibration_inputs=ignore_calibration_inputs,
+        ignore_depth_inputs=ignore_depth_inputs,
+        ignore_pose_inputs=ignore_pose_inputs,
+        ignore_depth_scale_inputs=ignore_depth_scale_inputs,
+        ignore_pose_scale_inputs=ignore_pose_scale_inputs,
         correct_pose=False,
         upscale=upscale,
     )
@@ -449,8 +507,8 @@ def main() -> None:
     parser.add_argument(
         "--num_faces",
         type=int,
-        default=12,
-        help="Number of views around the horizon (default: 12).",
+        default=10,
+        help="Number of views around the horizon (default: 10). Ceiling and floor are added after these.",
     )
     parser.add_argument(
         "--face_size",
@@ -502,6 +560,36 @@ def main() -> None:
         help="Number of images per DINOv2 forward. Omit to encode every view at once.",
     )
     parser.add_argument(
+        "--ignore_calibration_inputs",
+        action="store_true",
+        default=False,
+        help="Do not pass K from the pose JSON.",
+    )
+    parser.add_argument(
+        "--ignore_depth_inputs",
+        action="store_true",
+        default=False,
+        help="Do not pass the sibling .npy depth.",
+    )
+    parser.add_argument(
+        "--ignore_pose_inputs",
+        action="store_true",
+        default=False,
+        help="Do not pass cameraToWorld from the pose JSON.",
+    )
+    parser.add_argument(
+        "--ignore_depth_scale_inputs",
+        action="store_true",
+        default=False,
+        help="Do not tell the model that the depth is metric.",
+    )
+    parser.add_argument(
+        "--ignore_pose_scale_inputs",
+        action="store_true",
+        default=False,
+        help="Do not tell the model that the poses are metric.",
+    )
+    parser.add_argument(
         "--apache",
         action="store_true",
         help="Use the Apache 2.0 checkpoint (facebook/map-anything-apache).",
@@ -530,6 +618,11 @@ def main() -> None:
         model_name=model_name,
         device=args.device,
         upscale=args.upscale,
+        ignore_calibration_inputs=args.ignore_calibration_inputs,
+        ignore_depth_inputs=args.ignore_depth_inputs,
+        ignore_pose_inputs=args.ignore_pose_inputs,
+        ignore_depth_scale_inputs=args.ignore_depth_scale_inputs,
+        ignore_pose_scale_inputs=args.ignore_pose_scale_inputs,
     )
 
 
